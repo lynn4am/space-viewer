@@ -1,0 +1,191 @@
+import Foundation
+
+public struct HeadLine: Sendable, Equatable {
+    public let lineNumber: Int
+    public let data: Data
+    public let truncatedByLineLimit: Bool
+    public let truncatedBySizeLimit: Bool
+}
+
+public struct HeadLinesResult: Sendable {
+    public let lines: [HeadLine]
+    public let totalFileSize: UInt64
+    public let bytesRead: Int
+    public let stoppedByLineLimit: Bool
+    public let stoppedBySizeLimit: Bool
+    public let hasMoreData: Bool
+}
+
+public enum StreamReader {
+    public static func fileSize(of url: URL) -> UInt64 {
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = attrs[.size] as? NSNumber {
+            return size.uint64Value
+        }
+        return 0
+    }
+
+    /// Streams non-empty lines from the head of `url`, bounded by `maxLines`, `maxTotalBytes`, and `maxLineBytes`.
+    public static func readHeadLines(
+        url: URL,
+        maxLines: Int,
+        maxTotalBytes: Int,
+        maxLineBytes: Int
+    ) throws -> HeadLinesResult {
+        let total = fileSize(of: url)
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+
+        let lineLimit = max(1, maxLines)
+        let totalByteLimit = max(1, maxTotalBytes)
+        let perLineLimit = max(256, maxLineBytes)
+
+        var lines: [HeadLine] = []
+        lines.reserveCapacity(min(lineLimit, 256))
+
+        var currentLine = Data()
+        currentLine.reserveCapacity(min(perLineLimit, 4096))
+        var currentLineTruncated = false
+        var currentLineNumber = 1
+
+        var bytesRead = 0
+        var stoppedByLineLimit = false
+        var stoppedBySizeLimit = false
+        var reachedEOF = false
+        var hasLeftoverInChunk = false
+
+        func flushCurrentLine(truncatedBySize: Bool) {
+            if currentLine.last == 0x0D {
+                currentLine.removeLast()
+            }
+            let isOnlyWhitespace = !currentLineTruncated && !truncatedBySize && currentLine.allSatisfy {
+                $0 == 0x20 || $0 == 0x09 || $0 == 0x0D
+            }
+            if !isOnlyWhitespace && !currentLine.isEmpty {
+                let sanitized = (currentLineTruncated || truncatedBySize)
+                    ? trimIncompleteUTF8Tail(currentLine)
+                    : currentLine
+                lines.append(
+                    HeadLine(
+                        lineNumber: currentLineNumber,
+                        data: sanitized,
+                        truncatedByLineLimit: currentLineTruncated,
+                        truncatedBySizeLimit: truncatedBySize
+                    )
+                )
+            }
+            currentLine.removeAll(keepingCapacity: true)
+            currentLineTruncated = false
+            currentLineNumber += 1
+        }
+
+        func processSlice(_ slice: Data) {
+            var idx = slice.startIndex
+            while idx < slice.endIndex {
+                let byte = slice[idx]
+                bytesRead += 1
+                idx = slice.index(after: idx)
+
+                if byte == 0x0A { // '\n'
+                    flushCurrentLine(truncatedBySize: false)
+                    if lines.count >= lineLimit {
+                        stoppedByLineLimit = true
+                        if idx < slice.endIndex {
+                            hasLeftoverInChunk = true
+                        }
+                        return
+                    }
+                } else {
+                    if currentLine.count < perLineLimit {
+                        currentLine.append(byte)
+                    } else {
+                        currentLineTruncated = true
+                    }
+                }
+            }
+        }
+
+        // Strip leading UTF-8 BOM if present
+        let bomProbe = try handle.read(upToCount: min(3, totalByteLimit)) ?? Data()
+        if bomProbe.isEmpty {
+            reachedEOF = true
+        } else if bomProbe.count == 3 && bomProbe[0] == 0xEF && bomProbe[1] == 0xBB && bomProbe[2] == 0xBF {
+            bytesRead += 3
+        } else {
+            processSlice(bomProbe)
+        }
+
+        let chunkSize = 32_768
+        while !reachedEOF && !stoppedByLineLimit && bytesRead < totalByteLimit && lines.count < lineLimit {
+            let remaining = totalByteLimit - bytesRead
+            let toRead = min(chunkSize, remaining)
+            guard let chunk = try handle.read(upToCount: toRead), !chunk.isEmpty else {
+                reachedEOF = true
+                break
+            }
+            processSlice(chunk)
+        }
+
+        var hasMoreData = hasLeftoverInChunk
+        if !hasMoreData && !reachedEOF {
+            if let probe = try? handle.read(upToCount: 1), !probe.isEmpty {
+                hasMoreData = true
+            } else {
+                reachedEOF = true
+            }
+        }
+
+        if !stoppedByLineLimit && hasMoreData && bytesRead >= totalByteLimit {
+            stoppedBySizeLimit = true
+        }
+
+        if !currentLine.isEmpty && lines.count < lineLimit {
+            flushCurrentLine(truncatedBySize: stoppedBySizeLimit)
+        }
+
+        return HeadLinesResult(
+            lines: lines,
+            totalFileSize: max(total, UInt64(bytesRead)),
+            bytesRead: bytesRead,
+            stoppedByLineLimit: stoppedByLineLimit,
+            stoppedBySizeLimit: stoppedBySizeLimit,
+            hasMoreData: hasMoreData || stoppedByLineLimit || stoppedBySizeLimit
+        )
+    }
+
+    /// Removes trailing incomplete multi-byte UTF-8 sequence so truncated buffers decode cleanly without replacement chars.
+    public static func trimIncompleteUTF8Tail(_ data: Data) -> Data {
+        guard !data.isEmpty else { return data }
+        let count = data.count
+        let start = data.startIndex
+        var trailingContinuations = 0
+
+        var pos = count - 1
+        while pos >= 0 && trailingContinuations < 4 {
+            let b = data[start + pos]
+            if (b & 0xC0) == 0x80 {
+                trailingContinuations += 1
+                pos -= 1
+            } else {
+                let expectedLength: Int
+                if (b & 0x80) == 0 {
+                    expectedLength = 1
+                } else if (b & 0xE0) == 0xC0 {
+                    expectedLength = 2
+                } else if (b & 0xF0) == 0xE0 {
+                    expectedLength = 3
+                } else if (b & 0xF8) == 0xF0 {
+                    expectedLength = 4
+                } else {
+                    return data
+                }
+                let actualLength = trailingContinuations + 1
+                if actualLength < expectedLength {
+                    return data.prefix(pos)
+                }
+                return data
+            }
+        }
+        return data
+    }
+}
