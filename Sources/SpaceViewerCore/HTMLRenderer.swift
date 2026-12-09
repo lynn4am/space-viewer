@@ -42,7 +42,11 @@ public enum HTMLRenderer {
         body.reserveCapacity(data.bytesRead * 2 + 1024)
 
         if data.records.isEmpty {
-            body.append("<div class=\"empty\">空文件</div>")
+            if let src = data.sourceDescription {
+                body.append("<div class=\"empty\"><div>Empty file</div><div class=\"sub\">\(HTMLUtil.escape(src))</div></div>")
+            } else {
+                body.append("<div class=\"empty\">Empty file</div>")
+            }
         } else {
             body.append("<main class=\"content\">")
             var hasOpenPre = false
@@ -63,11 +67,11 @@ public enum HTMLRenderer {
                     }
                     let note: String
                     if record.truncatedBySizeLimit {
-                        note = "第 \(record.lineNumber) 行 · 达到读取大小上限已截断"
+                        note = "Line \(record.lineNumber) · Truncated at size limit"
                     } else if record.truncatedByLineLimit {
-                        note = "第 \(record.lineNumber) 行 · 单行过长已截断"
+                        note = "Line \(record.lineNumber) · Truncated (line too long)"
                     } else {
-                        note = "第 \(record.lineNumber) 行 · 非标准 JSON（原文展示）"
+                        note = "Line \(record.lineNumber) · Invalid JSON (raw text)"
                     }
                     body.append("<div class=\"fallback\">")
                     body.append("<div class=\"note\">\(HTMLUtil.escape(note))</div>")
@@ -80,16 +84,24 @@ public enum HTMLRenderer {
                 body.append("</pre>")
             }
 
+            var footnoteParts: [String] = []
+            if let src = data.sourceDescription {
+                footnoteParts.append(src)
+            }
             if data.hasMoreData {
-                let reason: String
+                let count = data.records.count
+                let unit = count == 1 ? "record" : "records"
+                let sizeInfo = "\(HTMLUtil.formatByteSize(data.totalFileSize)) \(data.totalSizeLabel)"
                 if data.stoppedBySizeLimit {
-                    reason = "已预览前 \(data.records.count) 条（达到 \(config.maxSizeKB) KB 上限 · 文件共 \(HTMLUtil.formatByteSize(data.totalFileSize))）"
+                    footnoteParts.append("Showing first \(count) \(unit) (\(config.maxSizeKB) KB limit · \(sizeInfo))")
                 } else if data.stoppedByLineLimit {
-                    reason = "已预览前 \(data.records.count) 条（达到 \(config.maxLines) 行上限 · 文件共 \(HTMLUtil.formatByteSize(data.totalFileSize))）"
+                    footnoteParts.append("Showing first \(count) \(unit) (\(config.maxLines)-line limit · \(sizeInfo))")
                 } else {
-                    reason = "仅预览文件头部（共 \(HTMLUtil.formatByteSize(data.totalFileSize))）"
+                    footnoteParts.append("Previewing head only (\(sizeInfo))")
                 }
-                body.append("<footer class=\"footnote\">\(HTMLUtil.escape(reason))</footer>")
+            }
+            if !footnoteParts.isEmpty {
+                body.append("<footer class=\"footnote\">\(HTMLUtil.escape(footnoteParts.joined(separator: " · ")))</footer>")
             }
 
             body.append("</main>")
@@ -106,7 +118,7 @@ public enum HTMLRenderer {
         body.reserveCapacity(data.bodyHTML.utf8.count + 2048)
 
         if data.isEmpty {
-            body.append("<div class=\"empty\">空文件</div>")
+            body.append("<div class=\"empty\">Empty file</div>")
         } else {
             body.append("<article class=\"markdown\">")
 
@@ -130,7 +142,7 @@ public enum HTMLRenderer {
             }
 
             if data.usedPlainTextFallback {
-                body.append("<div class=\"note fallback-banner\">Markdown 解析异常 · 原文展示</div>\n")
+                body.append("<div class=\"note fallback-banner\">Markdown parse fallback · Showing raw text</div>\n")
             }
 
             body.append(data.bodyHTML)
@@ -138,9 +150,9 @@ public enum HTMLRenderer {
             if data.hasMoreData {
                 let reason: String
                 if data.stoppedBySizeLimit {
-                    reason = "已预览文件前 \(config.maxSizeKB) KB（达到读取大小上限 · 文件共 \(HTMLUtil.formatByteSize(data.totalFileSize))）"
+                    reason = "Showing first \(config.maxSizeKB) KB of \(HTMLUtil.formatByteSize(data.totalFileSize))"
                 } else {
-                    reason = "仅预览文件头部（共 \(HTMLUtil.formatByteSize(data.totalFileSize))）"
+                    reason = "Previewing head only (\(HTMLUtil.formatByteSize(data.totalFileSize)) total)"
                 }
                 body.append("<footer class=\"footnote\">\(HTMLUtil.escape(reason))</footer>")
             }
@@ -161,8 +173,8 @@ public enum HTMLRenderer {
             body.append(
                 """
                 <div class="empty">
-                    <div>已加密压缩包</div>
-                    <div class="sub">文件目录已加密，无法预览</div>
+                    <div>Encrypted archive</div>
+                    <div class="sub">Directory listing is encrypted and cannot be previewed</div>
                 </div>
                 """
             )
@@ -171,24 +183,17 @@ public enum HTMLRenderer {
                 body.append(
                     """
                     <div class="empty">
-                        <div>空压缩包</div>
-                        <div class="sub">仅包含系统隐藏文件（已过滤 \(data.filteredNoiseCount) 项）</div>
+                        <div>Empty archive</div>
+                        <div class="sub">Only system metadata files (\(data.filteredNoiseCount) filtered)</div>
                     </div>
                     """
                 )
             } else {
-                body.append("<div class=\"empty\">空压缩包</div>")
+                body.append("<div class=\"empty\">Empty archive</div>")
             }
         } else {
             let totalVisible = data.fileCount + data.folderCount
-            let autoOpenDepth: Int
-            if totalVisible <= 120 {
-                autoOpenDepth = Int.max
-            } else if data.nodes.count == 1 && data.nodes[0].isDirectory {
-                autoOpenDepth = 2
-            } else {
-                autoOpenDepth = 1
-            }
+            let autoOpenDepth = PreviewSizeEstimator.archiveAutoOpenDepth(for: data)
 
             body.append("<main class=\"archive\"><div class=\"tree\" role=\"tree\">")
             for node in data.nodes {
@@ -198,18 +203,19 @@ public enum HTMLRenderer {
 
             var notes: [String] = []
             if let filter = data.singleStreamFilter {
-                notes.append("单文件压缩流（\(filter) · 压缩后 \(HTMLUtil.formatByteSize(data.totalArchiveSize))）")
+                notes.append("Single-file \(filter) stream (\(HTMLUtil.formatByteSize(data.totalArchiveSize)) compressed)")
             } else if data.stoppedByEntryLimit {
-                notes.append("已预览前 \(totalVisible) 项（达到条目上限 · 压缩包共 \(HTMLUtil.formatByteSize(data.totalArchiveSize))）")
+                notes.append("Showing first \(totalVisible) items (entry limit · \(HTMLUtil.formatByteSize(data.totalArchiveSize)) archive)")
             } else if data.stoppedByScanBudget {
                 let scanned = HTMLUtil.formatByteSize(UInt64(max(0, data.bytesScanned)))
-                notes.append("仅扫描前 \(scanned) 压缩流（压缩包共 \(HTMLUtil.formatByteSize(data.totalArchiveSize))）")
+                notes.append("Scanned first \(scanned) of compressed stream (\(HTMLUtil.formatByteSize(data.totalArchiveSize)) archive)")
             }
 
             if data.allEntriesEncrypted {
-                notes.append("已加密压缩包")
+                notes.append("Encrypted archive")
             } else if data.encryptedFileCount > 0 {
-                notes.append("含 \(data.encryptedFileCount) 个加密文件（已置灰）")
+                let unit = data.encryptedFileCount == 1 ? "file" : "files"
+                notes.append("\(data.encryptedFileCount) encrypted \(unit) dimmed")
             }
 
             if !notes.isEmpty {
@@ -227,10 +233,10 @@ public enum HTMLRenderer {
         "<svg class=\"caret-svg\" width=\"8\" height=\"8\" viewBox=\"0 0 8 8\" fill=\"none\" aria-hidden=\"true\"><path d=\"M2.5 1.5L5.5 4L2.5 6.5\" stroke=\"currentColor\" stroke-width=\"1.35\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"
 
     private static let archiveFolderSVG =
-        "<svg class=\"icon icon-folder\" width=\"15\" height=\"15\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\"><path d=\"M1.75 4.25C1.75 3.42 2.42 2.75 3.25 2.75H6.15C6.53 2.75 6.89 2.9 7.16 3.17L8.09 4.1C8.23 4.24 8.42 4.32 8.62 4.32H12.75C13.58 4.32 14.25 4.99 14.25 5.82V11.75C14.25 12.58 13.58 13.25 12.75 13.25H3.25C2.42 13.25 1.75 12.58 1.75 11.75V4.25Z\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/></svg>"
+        "<svg class=\"icon icon-folder\" width=\"14\" height=\"14\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\"><path d=\"M1.75 4.25C1.75 3.42 2.42 2.75 3.25 2.75H6.15C6.53 2.75 6.89 2.9 7.16 3.17L8.09 4.1C8.23 4.24 8.42 4.32 8.62 4.32H12.75C13.58 4.32 14.25 4.99 14.25 5.82V11.75C14.25 12.58 13.58 13.25 12.75 13.25H3.25C2.42 13.25 1.75 12.58 1.75 11.75V4.25Z\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/></svg>"
 
     private static let archiveFileSVG =
-        "<svg class=\"icon icon-file\" width=\"15\" height=\"15\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\"><path d=\"M3.75 2.75C3.75 2.2 4.2 1.75 4.75 1.75H9.1C9.37 1.75 9.62 1.86 9.81 2.04L12.46 4.69C12.64 4.88 12.75 5.13 12.75 5.4V13.25C12.75 13.8 12.3 14.25 11.75 14.25H4.75C4.2 14.25 3.75 13.8 3.75 13.25V2.75Z\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/><path d=\"M9.25 1.9V4.75C9.25 5.03 9.47 5.25 9.75 5.25H12.6\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"
+        "<svg class=\"icon icon-file\" width=\"14\" height=\"14\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\"><path d=\"M3.75 2.75C3.75 2.2 4.2 1.75 4.75 1.75H9.1C9.37 1.75 9.62 1.86 9.81 2.04L12.46 4.69C12.64 4.88 12.75 5.13 12.75 5.4V13.25C12.75 13.8 12.3 14.25 11.75 14.25H4.75C4.2 14.25 3.75 13.8 3.75 13.25V2.75Z\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/><path d=\"M9.25 1.9V4.75C9.25 5.03 9.47 5.25 9.75 5.25H12.6\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"
 
     private static func appendArchiveNode(
         _ node: ArchiveTreeNode,
@@ -290,10 +296,89 @@ public enum HTMLRenderer {
         }
     }
 
+    public static func renderCSV(
+        _ data: CSVPreviewData,
+        config: EffectivePreviewConfig
+    ) -> String {
+        var body = String()
+        body.reserveCapacity(max(2048, data.bytesRead * 2))
+
+        if data.isEmpty {
+            if let src = data.sourceDescription {
+                body.append("<div class=\"empty\"><div>Empty file</div><div class=\"sub\">\(HTMLUtil.escape(src))</div></div>")
+            } else {
+                body.append("<div class=\"empty\">Empty file</div>")
+            }
+        } else {
+            let colCount = max(data.displayedColumnCount, 1)
+            body.append("<main class=\"csv-page\"><table class=\"csv-table\">")
+
+            if let headers = data.headers {
+                body.append("<thead><tr>")
+                for col in 0..<colCount {
+                    let cell = col < headers.count ? headers[col] : CSVCell(displayText: "")
+                    body.append("<th>")
+                    body.append(renderCSVCell(cell))
+                    body.append("</th>")
+                }
+                body.append("</tr></thead>")
+            }
+
+            body.append("<tbody>")
+            for row in data.rows {
+                body.append("<tr>")
+                for col in 0..<colCount {
+                    let cell = col < row.count ? row[col] : CSVCell(displayText: "")
+                    body.append("<td>")
+                    body.append(renderCSVCell(cell))
+                    body.append("</td>")
+                }
+                body.append("</tr>")
+            }
+            body.append("</tbody></table>")
+
+            var notes: [String] = []
+            if let src = data.sourceDescription {
+                notes.append(src)
+            }
+            if data.hasMoreData {
+                let count = data.rows.count
+                let unit = count == 1 ? "row" : "rows"
+                let sizeInfo = "\(HTMLUtil.formatByteSize(data.totalFileSize)) \(data.totalSizeLabelPrefix)"
+                if data.stoppedBySizeLimit {
+                    notes.append("Showing first \(count) \(unit) (\(config.maxSizeKB) KB limit · \(sizeInfo))")
+                } else if data.stoppedByLineLimit {
+                    notes.append("Showing first \(count) \(unit) (\(config.maxLines)-line limit · \(sizeInfo))")
+                } else {
+                    notes.append("Previewing head only (\(sizeInfo))")
+                }
+            }
+            if data.totalDetectedColumns > data.displayedColumnCount {
+                notes.append("Showing \(data.displayedColumnCount) of \(data.totalDetectedColumns) columns")
+            }
+            if data.encodingName != "UTF-8" {
+                notes.append(data.encodingName)
+            }
+            if !notes.isEmpty {
+                body.append("<footer class=\"footnote\">\(HTMLUtil.escape(notes.joined(separator: " · ")))</footer>")
+            }
+            body.append("</main>")
+        }
+
+        return wrapCSVHTML(title: data.fileName, fontSize: config.fontSize, body: body)
+    }
+
+    private static func renderCSVCell(_ cell: CSVCell) -> String {
+        if cell.isTruncated, let full = cell.fullText {
+            return "<details class=\"cell-expand\"><summary>\(HTMLUtil.escape(cell.displayText))<span class=\"ellipsis\">…</span></summary><div class=\"cell-full\">\(HTMLUtil.escape(full))</div></details>"
+        }
+        return HTMLUtil.escape(cell.displayText)
+    }
+
     public static func renderError(fileName: String, message: String) -> String {
         let body = """
         <div class="empty">
-            <div>无法预览 \(HTMLUtil.escape(fileName))</div>
+            <div>Unable to preview \(HTMLUtil.escape(fileName))</div>
             <div class="sub">\(HTMLUtil.escape(message))</div>
         </div>
         """
@@ -301,7 +386,8 @@ public enum HTMLRenderer {
     }
 
     private static func wrapHTML(title: String, fontSize: Int, body: String) -> String {
-        """
+        let codeFontSize = max(11, fontSize - 1)
+        return """
         <!doctype html>
         <html lang="zh-CN">
         <head>
@@ -312,9 +398,9 @@ public enum HTMLRenderer {
         :root {
             color-scheme: light dark;
             --bg: #ffffff;
-            --fg: #1d1d1f;
+            --fg: #111111;
             --muted: #86868b;
-            --hairline: rgba(0, 0, 0, 0.08);
+            --hairline: rgba(0, 0, 0, 0.09);
         }
         @media (prefers-color-scheme: dark) {
             :root {
@@ -333,21 +419,21 @@ public enum HTMLRenderer {
             -webkit-font-smoothing: antialiased;
         }
         .content {
-            padding: 18px 22px 24px;
+            padding: 12px 16px 18px;
         }
         .code {
             margin: 0;
             font-family: "SF Mono", ui-monospace, Menlo, Monaco, "PingFang SC", monospace;
-            font-size: \(fontSize)px;
-            line-height: 1.55;
+            font-size: \(codeFontSize)px;
+            line-height: 1.48;
             color: var(--fg);
             white-space: pre-wrap;
             word-break: break-word;
             tab-size: 4;
         }
         .fallback {
-            margin: 12px 0;
-            padding: 8px 0 8px 12px;
+            margin: 10px 0;
+            padding: 6px 0 6px 10px;
             border-left: 2px solid var(--hairline);
         }
         .note {
@@ -357,24 +443,24 @@ public enum HTMLRenderer {
             color: var(--muted);
         }
         .footnote {
-            margin-top: 18px;
-            padding-top: 12px;
+            margin-top: 14px;
+            padding-top: 10px;
             border-top: 1px solid var(--hairline);
             font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
-            font-size: 12px;
+            font-size: 11.5px;
             color: var(--muted);
         }
         .empty {
-            padding: 56px 24px;
+            padding: 40px 24px;
             text-align: center;
             font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
-            font-size: 13px;
+            font-size: 12.5px;
             color: var(--muted);
         }
         .empty .sub {
             margin-top: 6px;
-            font-size: 12px;
-            opacity: 0.8;
+            font-size: 11.5px;
+            opacity: 0.85;
         }
         </style>
         </head>
@@ -397,15 +483,15 @@ public enum HTMLRenderer {
         :root {
             color-scheme: light dark;
             --bg: #ffffff;
-            --fg: #1d1d1f;
-            --fg-secondary: #424245;
+            --fg: #111111;
+            --fg-secondary: #3a3a3c;
             --muted: #86868b;
-            --hairline: rgba(0, 0, 0, 0.08);
+            --hairline: rgba(0, 0, 0, 0.09);
             --hairline-strong: rgba(0, 0, 0, 0.16);
-            --surface: rgba(0, 0, 0, 0.026);
-            --surface-strong: rgba(0, 0, 0, 0.055);
-            --code-bg: rgba(0, 0, 0, 0.032);
-            --link-underline: rgba(29, 29, 31, 0.30);
+            --surface: rgba(0, 0, 0, 0.025);
+            --surface-strong: rgba(0, 0, 0, 0.052);
+            --code-bg: rgba(0, 0, 0, 0.03);
+            --link-underline: rgba(17, 17, 17, 0.28);
         }
         @media (prefers-color-scheme: dark) {
             :root {
@@ -413,12 +499,12 @@ public enum HTMLRenderer {
                 --fg: #f5f5f7;
                 --fg-secondary: #d2d2d7;
                 --muted: #8e8e93;
-                --hairline: rgba(255, 255, 255, 0.11);
+                --hairline: rgba(255, 255, 255, 0.12);
                 --hairline-strong: rgba(255, 255, 255, 0.22);
-                --surface: rgba(255, 255, 255, 0.042);
-                --surface-strong: rgba(255, 255, 255, 0.085);
-                --code-bg: rgba(255, 255, 255, 0.055);
-                --link-underline: rgba(245, 245, 247, 0.36);
+                --surface: rgba(255, 255, 255, 0.04);
+                --surface-strong: rgba(255, 255, 255, 0.08);
+                --code-bg: rgba(255, 255, 255, 0.05);
+                --link-underline: rgba(245, 245, 247, 0.34);
             }
         }
         * { box-sizing: border-box; }
@@ -428,15 +514,15 @@ public enum HTMLRenderer {
             background: var(--bg);
             color: var(--fg);
             font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", sans-serif;
-            font-size: 14.5px;
-            line-height: 1.7;
+            font-size: 13.5px;
+            line-height: 1.6;
             -webkit-font-smoothing: antialiased;
             text-rendering: optimizeLegibility;
         }
         .markdown {
-            max-width: 760px;
+            max-width: 860px;
             margin: 0 auto;
-            padding: clamp(18px, 4vw, 32px) clamp(18px, 5vw, 38px) clamp(28px, 5vw, 44px);
+            padding: 18px 24px 24px;
             word-wrap: break-word;
             overflow-wrap: break-word;
         }
@@ -449,33 +535,33 @@ public enum HTMLRenderer {
             font-weight: 600;
             line-height: 1.3;
             color: var(--fg);
-            margin: 1.55em 0 0.6em;
+            margin: 1.35em 0 0.5em;
         }
         .markdown h1 {
-            font-size: 1.72em;
-            letter-spacing: -0.022em;
-            padding-bottom: 0.34em;
+            font-size: 1.56em;
+            letter-spacing: -0.02em;
+            padding-bottom: 0.28em;
             border-bottom: 1px solid var(--hairline);
-            margin-top: 0.2em;
+            margin-top: 0.1em;
         }
         .markdown h2 {
-            font-size: 1.34em;
-            letter-spacing: -0.015em;
-            padding-bottom: 0.24em;
+            font-size: 1.28em;
+            letter-spacing: -0.014em;
+            padding-bottom: 0.2em;
             border-bottom: 1px solid var(--hairline);
         }
-        .markdown h3 { font-size: 1.14em; letter-spacing: -0.01em; }
-        .markdown h4 { font-size: 1.02em; }
+        .markdown h3 { font-size: 1.12em; letter-spacing: -0.008em; }
+        .markdown h4 { font-size: 1.0em; }
         .markdown h5 { font-size: 0.94em; color: var(--fg-secondary); }
         .markdown h6 { font-size: 0.88em; color: var(--muted); }
 
         /* Prose & Inline */
-        .markdown p { margin: 0 0 0.95em; }
+        .markdown p { margin: 0 0 0.8em; }
         .markdown a {
             color: var(--fg);
             text-decoration: underline;
             text-decoration-color: var(--link-underline);
-            text-underline-offset: 2.5px;
+            text-underline-offset: 2px;
             text-decoration-thickness: 1px;
         }
         .markdown a:hover {
@@ -493,7 +579,7 @@ public enum HTMLRenderer {
             font-family: "SF Mono", ui-monospace, Menlo, Monaco, "PingFang SC", monospace;
             font-size: 0.86em;
             background: var(--surface-strong);
-            padding: 0.14em 0.38em;
+            padding: 0.12em 0.34em;
             border-radius: 4px;
             word-break: break-word;
         }
@@ -510,20 +596,20 @@ public enum HTMLRenderer {
         .markdown hr {
             border: 0;
             border-top: 1px solid var(--hairline);
-            margin: 24px 0;
+            margin: 18px 0;
         }
 
         /* Lists & Task Lists */
         .markdown ul, .markdown ol {
-            margin: 0 0 1em;
-            padding-left: 1.65em;
+            margin: 0 0 0.85em;
+            padding-left: 1.55em;
         }
         .markdown ul ul, .markdown ul ol, .markdown ol ul, .markdown ol ol {
-            margin-top: 0.3em;
-            margin-bottom: 0.3em;
+            margin-top: 0.25em;
+            margin-bottom: 0.25em;
         }
-        .markdown li { margin: 0.26em 0; }
-        .markdown li > p { margin: 0.3em 0; }
+        .markdown li { margin: 0.2em 0; }
+        .markdown li > p { margin: 0.25em 0; }
         .markdown li > p:first-child { margin-top: 0; }
         .markdown li > p:last-child { margin-bottom: 0; }
         .markdown ul.task-list {
@@ -531,7 +617,7 @@ public enum HTMLRenderer {
             padding-left: 0.2em;
         }
         .markdown ul.task-list ul.task-list {
-            padding-left: 1.45em;
+            padding-left: 1.4em;
         }
         .markdown li.task-item {
             list-style: none;
@@ -539,11 +625,11 @@ public enum HTMLRenderer {
         .markdown .task-line {
             display: flex;
             align-items: flex-start;
-            gap: 8px;
+            gap: 7px;
         }
         .markdown .task-box {
             flex: 0 0 14px;
-            margin-top: 5px;
+            margin-top: 4px;
             color: var(--muted);
         }
         .markdown .task-box.is-checked {
@@ -559,18 +645,18 @@ public enum HTMLRenderer {
 
         /* Blockquotes & Monochrome Callouts */
         .markdown blockquote {
-            margin: 14px 0;
-            padding: 2px 0 2px 15px;
-            border-left: 2.5px solid var(--hairline-strong);
+            margin: 12px 0;
+            padding: 1px 0 1px 13px;
+            border-left: 2px solid var(--hairline-strong);
             color: var(--fg-secondary);
         }
         .markdown blockquote > :first-child { margin-top: 0; }
         .markdown blockquote > :last-child { margin-bottom: 0; }
         .markdown .callout {
             position: relative;
-            margin: 16px 0;
-            padding: 12px 15px 12px 18px;
-            border-radius: 8px;
+            margin: 12px 0;
+            padding: 10px 13px 10px 16px;
+            border-radius: 7px;
             background: var(--surface);
             border: 1px solid var(--hairline);
             overflow: hidden;
@@ -581,7 +667,7 @@ public enum HTMLRenderer {
             left: 0;
             top: 0;
             bottom: 0;
-            width: 3px;
+            width: 2.5px;
             background: var(--hairline-strong);
         }
         .markdown .callout-warning::before, .markdown .callout-caution::before {
@@ -591,11 +677,11 @@ public enum HTMLRenderer {
             display: flex;
             align-items: center;
             gap: 6px;
-            font-size: 12.5px;
+            font-size: 12px;
             font-weight: 600;
             color: var(--fg);
-            margin-bottom: 5px;
-            line-height: 1.4;
+            margin-bottom: 4px;
+            line-height: 1.35;
         }
         .markdown .callout-icon {
             color: var(--fg-secondary);
@@ -607,14 +693,14 @@ public enum HTMLRenderer {
 
         /* Code Blocks */
         .markdown .code-block {
-            margin: 16px 0;
-            border-radius: 8px;
+            margin: 12px 0;
+            border-radius: 6px;
             background: var(--code-bg);
             border: 1px solid var(--hairline);
             overflow: hidden;
         }
         .markdown .code-lang {
-            padding: 7px 14px 0;
+            padding: 6px 12px 0;
             font-family: "SF Mono", ui-monospace, Menlo, monospace;
             font-size: 10.5px;
             letter-spacing: 0.02em;
@@ -623,34 +709,34 @@ public enum HTMLRenderer {
         }
         .markdown .code-block pre {
             margin: 0;
-            padding: 12px 14px;
+            padding: 10px 12px;
             overflow-x: auto;
             -webkit-overflow-scrolling: touch;
         }
         .markdown .code-lang + pre {
-            padding-top: 7px;
+            padding-top: 6px;
         }
         .markdown .code-block pre code {
             display: block;
             padding: 0;
             background: transparent;
             border-radius: 0;
-            font-size: 12.5px;
-            line-height: 1.58;
+            font-size: 12px;
+            line-height: 1.48;
             white-space: pre;
             word-break: normal;
             tab-size: 4;
             color: var(--fg);
         }
         .markdown .raw-html, .markdown .code-fallback {
-            margin: 14px 0;
-            padding: 12px 14px;
-            border-radius: 8px;
+            margin: 12px 0;
+            padding: 10px 12px;
+            border-radius: 6px;
             background: var(--code-bg);
             border: 1px solid var(--hairline);
             font-family: "SF Mono", ui-monospace, Menlo, monospace;
-            font-size: 12.5px;
-            line-height: 1.55;
+            font-size: 12px;
+            line-height: 1.48;
             white-space: pre-wrap;
             word-break: break-word;
             color: var(--fg-secondary);
@@ -658,27 +744,27 @@ public enum HTMLRenderer {
 
         /* GFM Tables */
         .markdown .table-wrap {
-            margin: 16px 0;
+            margin: 12px 0;
             overflow-x: auto;
             border: 1px solid var(--hairline);
-            border-radius: 8px;
+            border-radius: 6px;
         }
         .markdown table {
             width: 100%;
             border-collapse: collapse;
-            font-size: 13.5px;
-            line-height: 1.55;
+            font-size: 12.5px;
+            line-height: 1.45;
         }
         .markdown thead th {
             text-align: left;
-            font-weight: 600;
+            font-weight: 500;
             color: var(--fg);
             background: var(--surface);
-            padding: 9px 13px;
+            padding: 6px 10px;
             border-bottom: 1px solid var(--hairline-strong);
         }
         .markdown tbody td {
-            padding: 8px 13px;
+            padding: 5.5px 10px;
             border-bottom: 1px solid var(--hairline);
             vertical-align: top;
         }
@@ -688,20 +774,20 @@ public enum HTMLRenderer {
 
         /* YAML Frontmatter */
         .markdown .frontmatter {
-            margin: 0 0 22px;
-            padding: 12px 15px;
-            border-radius: 9px;
+            margin: 0 0 16px;
+            padding: 10px 13px;
+            border-radius: 7px;
             background: var(--surface);
             border: 1px solid var(--hairline);
         }
         .markdown .fm-grid {
             margin: 0;
             display: grid;
-            grid-template-columns: minmax(72px, auto) 1fr;
-            gap: 6px 16px;
+            grid-template-columns: minmax(68px, auto) 1fr;
+            gap: 5px 14px;
             align-items: baseline;
-            font-size: 12.5px;
-            line-height: 1.5;
+            font-size: 12px;
+            line-height: 1.45;
         }
         .markdown .fm-key {
             color: var(--muted);
@@ -720,49 +806,49 @@ public enum HTMLRenderer {
         }
         .markdown .fm-tag {
             display: inline-block;
-            padding: 1px 7px;
+            padding: 1px 6px;
             border-radius: 4px;
             background: var(--surface-strong);
-            font-size: 11.5px;
+            font-size: 11px;
             color: var(--fg-secondary);
         }
 
         /* Images & Elegant Sandboxed Placeholders */
         .markdown .img-figure {
-            margin: 18px 0;
+            margin: 14px 0;
             text-align: center;
         }
         .markdown .img-figure img {
             max-width: 100%;
             height: auto;
-            border-radius: 8px;
+            border-radius: 7px;
             border: 1px solid var(--hairline);
         }
         .markdown .img-figure figcaption {
-            margin-top: 7px;
-            font-size: 12px;
+            margin-top: 6px;
+            font-size: 11.5px;
             color: var(--muted);
         }
         .markdown .img-inline {
-            max-height: 1.4em;
-            vertical-align: -0.2em;
+            max-height: 1.35em;
+            vertical-align: -0.18em;
             border-radius: 3px;
         }
         .markdown .img-card {
-            margin: 16px 0;
-            padding: 13px 16px;
+            margin: 12px 0;
+            padding: 10px 13px;
             display: flex;
             align-items: center;
-            gap: 14px;
-            border-radius: 10px;
+            gap: 12px;
+            border-radius: 8px;
             background: var(--surface);
             border: 1px solid var(--hairline);
         }
         .markdown .img-card-icon {
-            width: 38px;
-            height: 38px;
-            flex: 0 0 38px;
-            border-radius: 8px;
+            width: 34px;
+            height: 34px;
+            flex: 0 0 34px;
+            border-radius: 7px;
             background: var(--surface-strong);
             color: var(--muted);
             display: flex;
@@ -774,10 +860,10 @@ public enum HTMLRenderer {
             min-width: 0;
         }
         .markdown .img-card-title {
-            font-size: 13px;
+            font-size: 12.5px;
             font-weight: 500;
             color: var(--fg);
-            line-height: 1.38;
+            line-height: 1.35;
             overflow-wrap: anywhere;
         }
         .markdown .img-card-meta {
@@ -786,13 +872,13 @@ public enum HTMLRenderer {
             align-items: center;
             flex-wrap: wrap;
             gap: 6px;
-            font-size: 11.5px;
+            font-size: 11px;
             color: var(--muted);
-            line-height: 1.4;
+            line-height: 1.38;
         }
         .markdown .img-card-path {
             font-family: "SF Mono", ui-monospace, Menlo, monospace;
-            font-size: 11px;
+            font-size: 10.5px;
             max-width: 100%;
             overflow: hidden;
             text-overflow: ellipsis;
@@ -809,12 +895,12 @@ public enum HTMLRenderer {
             align-items: center;
             gap: 4px;
             vertical-align: -0.16em;
-            padding: 1px 7px 1px 5px;
-            border-radius: 5px;
+            padding: 1px 6px 1px 5px;
+            border-radius: 4px;
             background: var(--surface);
             border: 1px solid var(--hairline);
             font-size: 0.84em;
-            line-height: 1.45;
+            line-height: 1.4;
             color: var(--fg-secondary);
             max-width: 100%;
         }
@@ -835,16 +921,16 @@ public enum HTMLRenderer {
             color: var(--muted);
         }
         .footnote {
-            margin-top: 24px;
-            padding-top: 12px;
+            margin-top: 18px;
+            padding-top: 10px;
             border-top: 1px solid var(--hairline);
-            font-size: 12px;
+            font-size: 11.5px;
             color: var(--muted);
         }
         .empty {
-            padding: 56px 24px;
+            padding: 40px 24px;
             text-align: center;
-            font-size: 13px;
+            font-size: 12.5px;
             color: var(--muted);
         }
         </style>
@@ -868,10 +954,10 @@ public enum HTMLRenderer {
         :root {
             color-scheme: light dark;
             --bg: #ffffff;
-            --fg: #1d1d1f;
-            --fg-secondary: #424245;
+            --fg: #111111;
+            --fg-secondary: #3a3a3c;
             --muted: #86868b;
-            --hairline: rgba(0, 0, 0, 0.08);
+            --hairline: rgba(0, 0, 0, 0.09);
             --surface: rgba(0, 0, 0, 0.032);
         }
         @media (prefers-color-scheme: dark) {
@@ -880,7 +966,7 @@ public enum HTMLRenderer {
                 --fg: #f5f5f7;
                 --fg-secondary: #d2d2d7;
                 --muted: #8e8e93;
-                --hairline: rgba(255, 255, 255, 0.11);
+                --hairline: rgba(255, 255, 255, 0.12);
                 --surface: rgba(255, 255, 255, 0.05);
             }
         }
@@ -891,14 +977,12 @@ public enum HTMLRenderer {
             background: var(--bg);
             color: var(--fg);
             font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", sans-serif;
-            font-size: 13px;
-            line-height: 1.45;
+            font-size: 12px;
+            line-height: 1.38;
             -webkit-font-smoothing: antialiased;
         }
         .archive {
-            max-width: 960px;
-            margin: 0 auto;
-            padding: 16px 20px 24px;
+            padding: 10px 14px 16px;
         }
         .tree {
             display: block;
@@ -919,8 +1003,8 @@ public enum HTMLRenderer {
             display: flex;
             align-items: center;
             gap: 6px;
-            min-height: 26px;
-            padding: 3.5px 8px;
+            min-height: 23px;
+            padding: 2.5px 6px;
             border-radius: 5px;
             color: var(--fg);
         }
@@ -946,9 +1030,9 @@ public enum HTMLRenderer {
             flex: 0 0 12px;
         }
         .icon {
-            width: 15px;
-            height: 15px;
-            flex: 0 0 15px;
+            width: 14px;
+            height: 14px;
+            flex: 0 0 14px;
         }
         .icon-folder {
             color: var(--fg-secondary);
@@ -973,14 +1057,14 @@ public enum HTMLRenderer {
         }
         .size {
             flex: 0 0 auto;
-            margin-left: 16px;
-            font-size: 12px;
+            margin-left: 20px;
+            font-size: 11px;
             font-variant-numeric: tabular-nums;
             color: var(--muted);
             white-space: nowrap;
         }
         .children {
-            margin-left: 14px;
+            margin-left: 11px;
             padding-left: 10px;
             border-left: 1px solid var(--hairline);
         }
@@ -992,10 +1076,141 @@ public enum HTMLRenderer {
             color: var(--muted);
         }
         .footnote {
-            margin-top: 18px;
-            padding-top: 12px;
+            margin-top: 12px;
+            padding-top: 9px;
             border-top: 1px solid var(--hairline);
-            font-size: 12px;
+            font-size: 11.5px;
+            color: var(--muted);
+        }
+        .empty {
+            padding: 40px 24px;
+            text-align: center;
+            font-size: 12.5px;
+            color: var(--muted);
+        }
+        .empty .sub {
+            margin-top: 6px;
+            font-size: 11.5px;
+            opacity: 0.85;
+        }
+        </style>
+        </head>
+        <body>
+        \(body)
+        </body>
+        </html>
+        """
+    }
+
+    private static func wrapCSVHTML(title: String, fontSize: Int, body: String) -> String {
+        let tableFontSize = max(10, fontSize - 2)
+        return """
+        <!doctype html>
+        <html lang="zh-CN">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>\(HTMLUtil.escape(title))</title>
+        <style>
+        :root {
+            color-scheme: light dark;
+            --bg: #ffffff;
+            --fg: #111111;
+            --fg-secondary: #3a3a3c;
+            --muted: #86868b;
+            --grid: #e2e2e2;
+            --surface: rgba(0, 0, 0, 0.03);
+        }
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --bg: #1e1e1e;
+                --fg: #f5f5f7;
+                --fg-secondary: #d2d2d7;
+                --muted: #8e8e93;
+                --grid: rgba(255, 255, 255, 0.14);
+                --surface: rgba(255, 255, 255, 0.05);
+            }
+        }
+        * { box-sizing: border-box; }
+        html, body {
+            margin: 0;
+            padding: 0;
+            background: var(--bg);
+            color: var(--fg);
+            font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", sans-serif;
+            font-size: \(tableFontSize)px;
+            line-height: 1.28;
+            -webkit-font-smoothing: antialiased;
+        }
+        .csv-page {
+            display: inline-block;
+            min-width: 100%;
+            padding: 8px 10px 14px;
+        }
+        .csv-table {
+            width: auto;
+            border-collapse: separate;
+            border-spacing: 0;
+            border-left: 1px solid var(--grid);
+            font-size: \(tableFontSize)px;
+            line-height: 1.28;
+            background: var(--bg);
+        }
+        .csv-table th, .csv-table td {
+            padding: 3px 6px;
+            text-align: left;
+            vertical-align: middle;
+            border-right: 1px solid var(--grid);
+            border-bottom: 1px solid var(--grid);
+            white-space: nowrap;
+            color: var(--fg);
+        }
+        .csv-table thead th {
+            position: sticky;
+            top: 0;
+            z-index: 10;
+            padding: 5px 6px;
+            background: var(--bg);
+            font-weight: 400;
+            box-shadow: inset 0 1px 0 var(--grid);
+        }
+        .csv-table > tbody:first-child > tr:first-child > td {
+            border-top: 1px solid var(--grid);
+        }
+        .cell-expand {
+            white-space: normal;
+        }
+        .cell-expand summary {
+            cursor: pointer;
+            list-style: none;
+            white-space: nowrap;
+        }
+        .cell-expand summary::-webkit-details-marker {
+            display: none;
+        }
+        .cell-expand .ellipsis {
+            color: var(--muted);
+            margin-left: 2px;
+        }
+        .cell-expand[open] summary {
+            color: var(--muted);
+            font-size: 11px;
+            margin-bottom: 4px;
+        }
+        .cell-full {
+            white-space: pre-wrap;
+            word-break: break-word;
+            max-width: 480px;
+            padding: 6px 8px;
+            border-radius: 5px;
+            background: var(--surface);
+            border: 1px solid var(--grid);
+            color: var(--fg-secondary);
+            font-size: \(max(11, tableFontSize))px;
+        }
+        .footnote {
+            margin-top: 10px;
+            font-size: 11.5px;
             color: var(--muted);
         }
         .empty {

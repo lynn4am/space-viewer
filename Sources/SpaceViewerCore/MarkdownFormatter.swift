@@ -1118,9 +1118,9 @@ public enum MarkdownFormatter {
             let cleanName = (lastComponent.isEmpty || lastComponent == "/") ? host : lastComponent
             let compactPath = host.isEmpty ? decoded : "\(host)\(path)"
             return (
-                fileName: cleanName.isEmpty ? "网络图片" : cleanName,
+                fileName: cleanName.isEmpty ? "Remote image" : cleanName,
                 displayPath: compactPath,
-                kindLabel: "网络图片"
+                kindLabel: "Remote image"
             )
         }
 
@@ -1136,9 +1136,9 @@ public enum MarkdownFormatter {
         let lastComponent = (withoutQuery as NSString).lastPathComponent
         let fileName = lastComponent.isEmpty ? normalizedPath : lastComponent
         return (
-            fileName: fileName.isEmpty ? "本地图片" : fileName,
+            fileName: fileName.isEmpty ? "Local image" : fileName,
             displayPath: normalizedPath,
-            kindLabel: "本地图片"
+            kindLabel: "Local image"
         )
     }
 

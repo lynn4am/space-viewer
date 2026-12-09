@@ -12,21 +12,24 @@ final class SpaceViewerMarkdownPreviewProvider: QLPreviewProvider, QLPreviewingC
         let config = ConfigStore.load().effective()
 
         let html: String
+        let canvasSize: PreviewCanvasSize
         do {
             let parsed = try MarkdownFormatter.loadAndRender(url: fileURL, config: config)
             html = HTMLRenderer.renderMarkdown(parsed, config: config)
+            canvasSize = PreviewSizeEstimator.estimateMarkdown(parsed)
             logger.notice(
-                "Rendered Markdown \(fileURL.lastPathComponent, privacy: .public): bytes=\(parsed.bytesRead) truncated=\(parsed.hasMoreData)"
+                "Rendered Markdown \(fileURL.lastPathComponent, privacy: .public): bytes=\(parsed.bytesRead) truncated=\(parsed.hasMoreData) size=\(Int(canvasSize.width))x\(Int(canvasSize.height))"
             )
         } catch {
             logger.error("Failed to preview Markdown \(fileURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
             html = HTMLRenderer.renderError(fileName: fileURL.lastPathComponent, message: error.localizedDescription)
+            canvasSize = PreviewSizeEstimator.errorSize
         }
 
         let payload = Data(html.utf8)
         let reply = QLPreviewReply(
             dataOfContentType: .html,
-            contentSize: CGSize(width: 900, height: 720)
+            contentSize: CGSize(width: canvasSize.width, height: canvasSize.height)
         ) { _ in
             payload
         }

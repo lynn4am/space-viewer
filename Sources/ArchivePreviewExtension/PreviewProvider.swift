@@ -12,33 +12,39 @@ final class SpaceViewerArchivePreviewProvider: QLPreviewProvider, QLPreviewingCo
         let config = ConfigStore.load().effective()
 
         let html: String
-        let contentSize: CGSize
+        let canvasSize: PreviewCanvasSize
         do {
             let content = try ArchiveReader.load(url: fileURL, config: config)
             switch content {
             case .archive(let parsed):
                 html = HTMLRenderer.renderArchive(parsed)
-                contentSize = CGSize(width: 820, height: 640)
+                canvasSize = PreviewSizeEstimator.estimateArchive(parsed)
                 logger.notice(
-                    "Rendered Archive \(fileURL.lastPathComponent, privacy: .public): format=\(parsed.formatName, privacy: .public) files=\(parsed.fileCount) folders=\(parsed.folderCount) encrypted=\(parsed.hasEncryptedContent)"
+                    "Rendered Archive \(fileURL.lastPathComponent, privacy: .public): format=\(parsed.formatName, privacy: .public) files=\(parsed.fileCount) folders=\(parsed.folderCount) encrypted=\(parsed.hasEncryptedContent) size=\(Int(canvasSize.width))x\(Int(canvasSize.height))"
                 )
             case .jsonl(let parsed):
                 html = HTMLRenderer.renderJSONL(parsed, config: config)
-                contentSize = CGSize(width: 860, height: 680)
+                canvasSize = PreviewSizeEstimator.estimateJSONL(parsed, config: config)
                 logger.notice(
-                    "Rendered compressed JSONL \(fileURL.lastPathComponent, privacy: .public): records=\(parsed.records.count) truncated=\(parsed.hasMoreData)"
+                    "Rendered compressed JSONL \(fileURL.lastPathComponent, privacy: .public): records=\(parsed.records.count) truncated=\(parsed.hasMoreData) size=\(Int(canvasSize.width))x\(Int(canvasSize.height))"
+                )
+            case .csv(let parsed):
+                html = HTMLRenderer.renderCSV(parsed, config: config)
+                canvasSize = PreviewSizeEstimator.estimateCSV(parsed)
+                logger.notice(
+                    "Rendered compressed CSV \(fileURL.lastPathComponent, privacy: .public): rows=\(parsed.rows.count) cols=\(parsed.displayedColumnCount) truncated=\(parsed.hasMoreData) size=\(Int(canvasSize.width))x\(Int(canvasSize.height))"
                 )
             }
         } catch {
             logger.error("Failed to preview Archive \(fileURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
             html = HTMLRenderer.renderError(fileName: fileURL.lastPathComponent, message: error.localizedDescription)
-            contentSize = CGSize(width: 820, height: 640)
+            canvasSize = PreviewSizeEstimator.errorSize
         }
 
         let payload = Data(html.utf8)
         let reply = QLPreviewReply(
             dataOfContentType: .html,
-            contentSize: contentSize
+            contentSize: CGSize(width: canvasSize.width, height: canvasSize.height)
         ) { _ in
             payload
         }

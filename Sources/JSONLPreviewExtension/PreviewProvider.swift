@@ -12,21 +12,24 @@ final class SpaceViewerJSONLPreviewProvider: QLPreviewProvider, QLPreviewingCont
         let config = ConfigStore.load().effective()
 
         let html: String
+        let canvasSize: PreviewCanvasSize
         do {
             let parsed = try JSONLFormatter.loadAndFormat(url: fileURL, config: config)
             html = HTMLRenderer.renderJSONL(parsed, config: config)
+            canvasSize = PreviewSizeEstimator.estimateJSONL(parsed, config: config)
             logger.notice(
-                "Rendered JSONL \(fileURL.lastPathComponent, privacy: .public): records=\(parsed.records.count) bytes=\(parsed.bytesRead)"
+                "Rendered JSONL \(fileURL.lastPathComponent, privacy: .public): records=\(parsed.records.count) bytes=\(parsed.bytesRead) size=\(Int(canvasSize.width))x\(Int(canvasSize.height))"
             )
         } catch {
             logger.error("Failed to preview JSONL \(fileURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
             html = HTMLRenderer.renderError(fileName: fileURL.lastPathComponent, message: error.localizedDescription)
+            canvasSize = PreviewSizeEstimator.errorSize
         }
 
         let payload = Data(html.utf8)
         let reply = QLPreviewReply(
             dataOfContentType: .html,
-            contentSize: CGSize(width: 900, height: 680)
+            contentSize: CGSize(width: canvasSize.width, height: canvasSize.height)
         ) { _ in
             payload
         }
