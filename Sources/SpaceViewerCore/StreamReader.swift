@@ -16,6 +16,14 @@ public struct HeadLinesResult: Sendable {
     public let hasMoreData: Bool
 }
 
+public struct HeadTextResult: Sendable, Equatable {
+    public let text: String
+    public let totalFileSize: UInt64
+    public let bytesRead: Int
+    public let stoppedBySizeLimit: Bool
+    public let hasMoreData: Bool
+}
+
 public enum StreamReader {
     public static func fileSize(of url: URL) -> UInt64 {
         if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
@@ -150,6 +158,82 @@ public enum StreamReader {
             stoppedByLineLimit: stoppedByLineLimit,
             stoppedBySizeLimit: stoppedBySizeLimit,
             hasMoreData: hasMoreData || stoppedByLineLimit || stoppedBySizeLimit
+        )
+    }
+
+    /// Streams raw UTF-8 text from the head of `url`, bounded strictly by `maxTotalBytes`.
+    /// Preserves blank lines (required for Markdown structure) and trims truncated tails cleanly.
+    public static func readHeadText(
+        url: URL,
+        maxTotalBytes: Int
+    ) throws -> HeadTextResult {
+        let total = fileSize(of: url)
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+
+        let totalByteLimit = max(1, maxTotalBytes)
+        var buffer = Data()
+        buffer.reserveCapacity(min(totalByteLimit, 65_536))
+
+        var bytesRead = 0
+        var reachedEOF = false
+
+        // Strip leading UTF-8 BOM if present
+        let bomProbe = try handle.read(upToCount: min(3, totalByteLimit)) ?? Data()
+        if bomProbe.isEmpty {
+            reachedEOF = true
+        } else if bomProbe.count == 3 && bomProbe[0] == 0xEF && bomProbe[1] == 0xBB && bomProbe[2] == 0xBF {
+            bytesRead += 3
+        } else {
+            buffer.append(bomProbe)
+            bytesRead += bomProbe.count
+        }
+
+        let chunkSize = 32_768
+        while !reachedEOF && bytesRead < totalByteLimit {
+            let remaining = totalByteLimit - bytesRead
+            let toRead = min(chunkSize, remaining)
+            guard let chunk = try handle.read(upToCount: toRead), !chunk.isEmpty else {
+                reachedEOF = true
+                break
+            }
+            buffer.append(chunk)
+            bytesRead += chunk.count
+        }
+
+        var hasMoreData = false
+        if !reachedEOF {
+            if let probe = try? handle.read(upToCount: 1), !probe.isEmpty {
+                hasMoreData = true
+            } else {
+                reachedEOF = true
+            }
+        }
+
+        let stoppedBySizeLimit = hasMoreData && bytesRead >= totalByteLimit
+        if stoppedBySizeLimit {
+            buffer = trimIncompleteUTF8Tail(buffer)
+            // Avoid slicing halfway through a Markdown construct by backing up to a nearby newline.
+            if let lastNewline = buffer.lastIndex(of: 0x0A),
+               lastNewline > buffer.startIndex,
+               (buffer.endIndex - lastNewline) <= 16_384 {
+                buffer = Data(buffer[..<lastNewline])
+            }
+        }
+
+        var text = String(decoding: buffer, as: UTF8.self)
+        if text.contains("\r") {
+            text = text
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+        }
+
+        return HeadTextResult(
+            text: text,
+            totalFileSize: max(total, UInt64(bytesRead)),
+            bytesRead: bytesRead,
+            stoppedBySizeLimit: stoppedBySizeLimit,
+            hasMoreData: hasMoreData
         )
     }
 

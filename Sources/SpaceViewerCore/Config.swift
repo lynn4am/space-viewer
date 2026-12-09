@@ -4,6 +4,7 @@ import Darwin
 public enum SpaceViewerConstants {
     public static let appBundleID = "com.spaceviewer.app"
     public static let jsonlExtensionBundleID = "com.spaceviewer.app.jsonl-preview"
+    public static let markdownExtensionBundleID = "com.spaceviewer.app.markdown-preview"
     public static let jsonlUTI = "com.spaceviewer.jsonl"
     public static let configDirName = "space-viewer"
     public static let configFileName = "config.json"
