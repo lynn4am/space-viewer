@@ -29,7 +29,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @MainActor
 final class SettingsViewModel: ObservableObject {
     @Published var config: SpaceViewerConfig
-    @Published var isHostingEnabled: Bool
+    @Published var isJSONLEnabled: Bool
+    @Published var isMarkdownEnabled: Bool
     @Published var statusMessage: String = "修改自动生效 · 不更改默认打开方式"
     @Published var statusIsError: Bool = false
 
@@ -38,19 +39,32 @@ final class SettingsViewModel: ObservableObject {
     init() {
         ConfigStore.ensureDefaultConfigExists()
         self.config = ConfigStore.load()
-        self.isHostingEnabled = PluginManager.queryState().isEffectivelyEnabled
+        self.isJSONLEnabled = PluginManager.queryState(for: .jsonl).isEffectivelyEnabled
+        self.isMarkdownEnabled = PluginManager.queryState(for: .markdown).isEffectivelyEnabled
     }
 
-    func setHostingEnabled(_ enabled: Bool) {
-        switch PluginManager.setEnabled(enabled) {
+    func setExtensionEnabled(_ enabled: Bool, for ext: PreviewExtension) {
+        switch PluginManager.setEnabled(enabled, for: ext) {
         case .success(let state):
-            isHostingEnabled = state.isEffectivelyEnabled
+            let effective = state.isEffectivelyEnabled
+            applyState(effective, for: ext)
             statusIsError = false
-            statusMessage = isHostingEnabled ? "已开启 .jsonl 空格预览" : "已关闭 .jsonl 空格预览"
+            statusMessage = effective
+                ? "已开启 \(ext.formatLabel) 空格预览"
+                : "已关闭 \(ext.formatLabel) 空格预览"
         case .failure(let error):
-            isHostingEnabled = PluginManager.queryState().isEffectivelyEnabled
+            applyState(PluginManager.queryState(for: ext).isEffectivelyEnabled, for: ext)
             statusIsError = true
             statusMessage = "切换失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func applyState(_ enabled: Bool, for ext: PreviewExtension) {
+        switch ext {
+        case .jsonl:
+            isJSONLEnabled = enabled
+        case .markdown:
+            isMarkdownEnabled = enabled
         }
     }
 
@@ -92,7 +106,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("SpaceViewer")
                         .font(.headline)
-                    Text("JSONL 快速查看插件")
+                    Text("JSONL · Markdown 快速查看插件")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                 }
@@ -105,10 +119,18 @@ struct SettingsView: View {
             Form {
                 Section {
                     Toggle(isOn: Binding(
-                        get: { vm.isHostingEnabled },
-                        set: { vm.setHostingEnabled($0) }
+                        get: { vm.isJSONLEnabled },
+                        set: { vm.setExtensionEnabled($0, for: .jsonl) }
                     )) {
                         Text("启用 .jsonl 预览")
+                    }
+                    .toggleStyle(.switch)
+
+                    Toggle(isOn: Binding(
+                        get: { vm.isMarkdownEnabled },
+                        set: { vm.setExtensionEnabled($0, for: .markdown) }
+                    )) {
+                        Text("启用 .md 预览")
                     }
                     .toggleStyle(.switch)
                 }
@@ -158,7 +180,7 @@ struct SettingsView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
-        .frame(width: 390, height: 300)
+        .frame(width: 390, height: 342)
         .onChange(of: vm.config) { _ in
             vm.saveConfig()
         }

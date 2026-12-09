@@ -1,6 +1,38 @@
 import Foundation
 import SpaceViewerCore
 
+enum PreviewExtension: CaseIterable {
+    case jsonl
+    case markdown
+
+    var bundleID: String {
+        switch self {
+        case .jsonl:
+            return SpaceViewerConstants.jsonlExtensionBundleID
+        case .markdown:
+            return SpaceViewerConstants.markdownExtensionBundleID
+        }
+    }
+
+    var embeddedRelativePath: String {
+        switch self {
+        case .jsonl:
+            return "Contents/PlugIns/JSONLPreview.appex"
+        case .markdown:
+            return "Contents/PlugIns/MarkdownPreview.appex"
+        }
+    }
+
+    var formatLabel: String {
+        switch self {
+        case .jsonl:
+            return ".jsonl"
+        case .markdown:
+            return ".md"
+        }
+    }
+}
+
 enum PluginElectionState: Equatable {
     case enabled
     case disabled
@@ -14,13 +46,11 @@ enum PluginElectionState: Equatable {
 
 enum PluginManager {
     private static let lsregisterPath = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-    private static let bundleID = SpaceViewerConstants.jsonlExtensionBundleID
-    private static let embeddedRelativePath = "Contents/PlugIns/JSONLPreview.appex"
 
-    static func queryState() -> PluginElectionState {
-        let output = runCommand("/usr/bin/pluginkit", arguments: ["-m", "-v", "-i", bundleID])
+    static func queryState(for ext: PreviewExtension) -> PluginElectionState {
+        let output = runCommand("/usr/bin/pluginkit", arguments: ["-m", "-v", "-i", ext.bundleID])
         for rawLine in output.stdout.components(separatedBy: .newlines) {
-            guard rawLine.contains(bundleID) else { continue }
+            guard rawLine.contains(ext.bundleID) else { continue }
             if rawLine.hasPrefix("+") {
                 return .enabled
             } else if rawLine.hasPrefix("-") {
@@ -32,18 +62,18 @@ enum PluginManager {
         return .notRegistered
     }
 
-    static func setEnabled(_ enabled: Bool) -> Result<PluginElectionState, Error> {
+    static func setEnabled(_ enabled: Bool, for ext: PreviewExtension) -> Result<PluginElectionState, Error> {
         let appURL = Bundle.main.bundleURL
         if appURL.pathExtension == "app" {
             _ = runCommand(lsregisterPath, arguments: ["-f", appURL.path])
-            let extURL = appURL.appendingPathComponent(embeddedRelativePath)
+            let extURL = appURL.appendingPathComponent(ext.embeddedRelativePath)
             if FileManager.default.fileExists(atPath: extURL.path) {
                 _ = runCommand("/usr/bin/pluginkit", arguments: ["-a", extURL.path])
             }
         }
 
         let election = enabled ? "use" : "ignore"
-        let res = runCommand("/usr/bin/pluginkit", arguments: ["-e", election, "-i", bundleID])
+        let res = runCommand("/usr/bin/pluginkit", arguments: ["-e", election, "-i", ext.bundleID])
         if res.exitCode != 0 {
             let message = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             return .failure(NSError(
@@ -54,7 +84,7 @@ enum PluginManager {
         }
 
         _ = runCommand("/usr/bin/qlmanage", arguments: ["-r"])
-        return .success(queryState())
+        return .success(queryState(for: ext))
     }
 
     private struct CommandResult {
