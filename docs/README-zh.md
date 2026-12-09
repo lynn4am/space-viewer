@@ -2,16 +2,18 @@
 
 [English](../README.md) | 简体中文
 
-极简的 macOS 原生 Quick Look（空格预览）插件，专为大体积 `.jsonl` 文件设计。
+极简的 macOS 原生 Quick Look（空格预览）插件，专为 `.jsonl` 与 Markdown（`.md`）文件设计。
 
-在 Finder 中选中 `.jsonl` 按空格，即可瞬间以 Apple 原生风格查看文件头部的格式化内容，不再只看到一个空白图标，同时完全保留你原有的默认打开方式（如 Sublime Text）。
+在 Finder 中选中 `.jsonl` 或 `.md` 按空格，即可瞬间以 Apple 原生单色排版查看预览，不卡大文件，也完全保留你原有的默认打开方式（如 Sublime Text、Typora 等）。
 
 ## 核心特性
 
-* **流式头部读取**：仅按字节流读取文件开头，受 `max_lines`（最大预览行数）与 `max_size_kb`（最大读取大小）双重限制，内置单行字节保护，几百 MB / GB 级大文件也能秒开不卡顿。
-* **Apple 原生纯净风格**：逐条 4 空格缩进、完整保留原始字段顺序、中文及 Emoji 原样展示（自动解码 `\uXXXX`、不转义 `/`）、统一 Apple 默认字体颜色并自动适配系统深/浅色模式；遇到坏行或截断时优雅降级提示。
-* **不更改原有打开方式**：不抢占文件关联，安装时自动保留系统里原有的 `.jsonl` 默认打开应用与图标。
-* **极简设置界面**：打开 `/Applications/SpaceViewer.app` 可一键开关预览托管、调整 `max_lines` 和 `max_size_kb`，修改后下次按空格立即生效。
+* **流式头部读取**：仅按字节流读取文件开头，受 `max_size_kb` 上限保护（`.jsonl` 同时受 `max_lines` 与单行字节上限保护），几百 MB / GB 级大文件也能秒开且不触发 Quick Look 内存上限。
+* **清晰的 `.jsonl` 格式化**：逐条 4 空格缩进、完整保留原始字段顺序、中文及 Emoji 原样展示（自动解码 `\uXXXX`、不转义 `/`）；遇到坏行或截断时以极简灰字提示。
+* **阅读器级 Markdown 排版**：纯 Swift 零依赖，基于 macOS `Foundation` 原生解析转译为语义化 HTML，完整支持 YAML Frontmatter 元信息卡、GFM 表格对齐、单色任务复选框、GitHub/Obsidian 风格单色提示块（Callout）与代码块静默语言标签；受沙盒限制无法加载的本地/远程图片会自动降级为精致的单色占位卡片或行内胶囊（`data:image/...` 内联图片则直接渲染），杜绝破图框。
+* **Apple 原生纯净风格**：统一单色文字体系与自动深/浅色模式适配，无多余工具栏与花哨高亮，兼顾空格大窗与 Finder 右侧窄栏预览。
+* **不更改原有打开方式**：不抢占文件关联，安装时自动保留系统里原有的 `.jsonl` 与 `.md` 默认打开应用及图标。
+* **按格式独立开关**：打开 `/Applications/SpaceViewer.app` 可分别开关 `.jsonl` 与 `.md` 预览托管并调整读取上限，关闭某格式后即刻恢复系统原生预览行为。
 * **零 Xcode IDE 依赖**：纯原生 Swift 实现、无第三方依赖，只需 macOS Command Line Tools 即可一键编译安装。
 
 ## 环境要求
@@ -29,8 +31,8 @@ chmod +x scripts/*.sh
 ```
 
 安装完成后：
-1. 在 Finder 中选中任意 `.jsonl` 文件，按 **空格键** 即可预览。
-2. 打开 `/Applications/SpaceViewer.app` 可切换预览托管开关或修改限制参数。
+1. 在 Finder 中选中任意 `.jsonl` 或 `.md` 文件，按 **空格键** 即可预览。
+2. 打开 `/Applications/SpaceViewer.app` 可分别切换 `.jsonl` / `.md` 预览开关或修改限制参数。
 
 ## 配置文件
 
@@ -43,8 +45,8 @@ chmod +x scripts/*.sh
 }
 ```
 
-* `max_lines`：最多预览的记录条数（默认 `100`，范围 `1 ~ 10000`）。
-* `max_size_kb`：最多从文件头读取的字节大小，单位 KB（默认 `512`，范围 `4 ~ 16384`）。手动编辑配置时也兼容 `"max_size": "256KB"` / `"1MB"` 或字节整数写法。
+* `max_lines`：`.jsonl` 最多预览的记录条数（默认 `100`，范围 `1 ~ 10000`）。
+* `max_size_kb`：`.jsonl` 与 `.md` 最多从文件头读取的字节大小，单位 KB（默认 `512`，范围 `4 ~ 16384`）。手动编辑配置时也兼容 `"max_size": "256KB"` / `"1MB"` 或字节整数写法。
 
 ## 项目结构
 
@@ -52,12 +54,14 @@ chmod +x scripts/*.sh
 space-viewer/
 ├── Package.swift                                  # SwiftPM 工程定义
 ├── Sources/
-│   ├── SpaceViewerCore/                           # 共享核心库（配置、流式读取、JSONL 格式化、HTML 渲染）
-│   ├── JSONLPreviewExtension/                     # 沙盒化的 Quick Look Preview Extension (.appex)
+│   ├── SpaceViewerCore/                           # 共享核心库（配置、流式读取、JSONL / Markdown 格式化、HTML 渲染）
+│   ├── JSONLPreviewExtension/                     # 沙盒化的 .jsonl Quick Look Preview Extension (.appex)
+│   ├── MarkdownPreviewExtension/                  # 沙盒化的 .md Quick Look Preview Extension (.appex)
 │   └── SpaceViewerApp/                            # 极简 SwiftUI 设置宿主应用 + pluginkit 开关管理
 ├── Resources/
 │   ├── App/                                       # 宿主 App Info.plist 与 AppIcon.icns
-│   └── JSONLPreview/                              # 扩展 Info.plist 与沙盒 Entitlements.plist
+│   ├── JSONLPreview/                              # JSONL 扩展 Info.plist 与沙盒 Entitlements.plist
+│   └── MarkdownPreview/                           # Markdown 扩展 Info.plist 与沙盒 Entitlements.plist
 ├── Tests/SpaceViewerTests/                        # 核心模块单元测试
 ├── scripts/                                       # build.sh / install.sh / uninstall.sh
 └── docs/
@@ -75,12 +79,14 @@ swift run SpaceViewerTests
 
 # 查看扩展注册与启用状态（+ 表示已启用，- 表示已停用）
 pluginkit -m -v -i com.spaceviewer.app.jsonl-preview
+pluginkit -m -v -i com.spaceviewer.app.markdown-preview
 
 # 手动刷新 Quick Look 缓存
 qlmanage -r && qlmanage -r cache
 
 # 命令行测试预览并查看扩展日志
 qlmanage -p /path/to/sample.jsonl
+qlmanage -p /path/to/README.md
 /usr/bin/log show --last 30s --predicate 'subsystem BEGINSWITH "com.spaceviewer.app"' --style compact
 ```
 
@@ -90,4 +96,4 @@ qlmanage -p /path/to/sample.jsonl
 ./scripts/uninstall.sh
 ```
 
-卸载会停用并注销 Quick Look 扩展、删除 `/Applications/SpaceViewer.app` 并刷新缓存；`~/.config/space-viewer/config.json` 会保留，如需彻底清理可手动删除。
+卸载会停用并注销所有 Quick Look 扩展、删除 `/Applications/SpaceViewer.app` 并刷新缓存；`~/.config/space-viewer/config.json` 会保留，如需彻底清理可手动删除。
