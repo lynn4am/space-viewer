@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 import SpaceViewerCore
 
@@ -113,8 +114,8 @@ func testJSONLMaxLinesAndMonochromeHTMLRendering() throws {
     try assertTrue(!html.contains("<b>1</b>"), "should not emit unescaped HTML tags")
     try assertTrue(!html.contains("summary-bar"), "should not include summary bar")
     try assertTrue(!html.contains("<span class=\"jk\""), "should use clean monochrome text without syntax color spans")
-    try assertTrue(html.contains("非标准 JSON"), "should show subtle note for malformed line")
-    try assertTrue(html.contains("达到 5 行上限"), "should show subtle truncation footnote")
+    try assertTrue(html.contains("Invalid JSON"), "should show subtle note for malformed line")
+    try assertTrue(html.contains("5-line limit"), "should show subtle truncation footnote")
 }
 
 func testJSONLSingleLineByteCapTrimsUTF8Cleanly() throws {
@@ -264,11 +265,11 @@ func testMarkdownImagesPlaceholdersAndDataURI() throws {
     try assertTrue(html.contains("<figure class=\"img-card\">"), "should render standalone image placeholder card")
     try assertTrue(html.contains("<div class=\"img-card-title\">系统架构图</div>"), "should display image alt as card title")
     try assertTrue(html.contains("./docs/架构.png"), "should percent-decode local path for display")
-    try assertTrue(html.contains("<span class=\"img-card-kind\">本地图片</span>"), "should tag local image")
+    try assertTrue(html.contains("<span class=\"img-card-kind\">Local image</span>"), "should tag local image")
     try assertTrue(html.contains("<div class=\"img-card-title\">untitled.png</div>"), "should fall back to filename when alt is empty")
     try assertTrue(!html.contains("\u{FFFC}"), "should strip object replacement character from empty-alt image")
     try assertTrue(html.contains("<span class=\"img-chip\""), "should render inline image as compact chip")
-    try assertTrue(html.contains("<span class=\"img-card-kind\">网络图片</span>"), "should tag remote image")
+    try assertTrue(html.contains("<span class=\"img-card-kind\">Remote image</span>"), "should tag remote image")
     try assertTrue(html.contains("<img src=\"data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=\" alt=\"内联矢量\">"), "should render inline data URI image directly")
     try assertTrue(html.contains("<div class=\"img-card-title\">项目徽标</div>"), "should convert raw HTML <img> into placeholder card")
 }
@@ -301,7 +302,7 @@ func testMarkdownHTMLSanitizationAndTruncatedFenceHealing() throws {
     try assertTrue(!html.contains("javascript:alert"), "should strip unsafe javascript: href")
     try assertTrue(html.contains("&lt;script&gt;"), "should escape unsafe <script> tags")
     try assertTrue(html.contains("<div class=\"code-lang\">python</div>"), "should heal truncated unclosed code fence")
-    try assertTrue(html.contains("已预览文件前 64 KB"), "should show subtle truncation footnote")
+    try assertTrue(html.contains("Showing first 64 KB"), "should show subtle truncation footnote")
 }
 
 func runShell(_ command: String) throws {
@@ -487,7 +488,7 @@ func testArchiveReaderWindowsGBKAndEncryptedZip() throws {
 
     let gbkHTML = HTMLRenderer.renderArchive(gbkData)
     try assertTrue(gbkHTML.contains("row-file is-encrypted"), "encrypted file row should be muted")
-    try assertTrue(gbkHTML.contains("已加密压缩包"), "fully encrypted archive should show subtle footnote")
+    try assertTrue(gbkHTML.contains("Encrypted archive"), "fully encrypted archive should show subtle footnote")
 
     // 2. Real partially-encrypted ZIP created via system `zip -P` (including encrypted __MACOSX/._* sidecar)
     let workDir = tempDir.appendingPathComponent("mix", isDirectory: true)
@@ -508,7 +509,7 @@ func testArchiveReaderWindowsGBKAndEncryptedZip() throws {
     try assertEqual(mixedData.encryptedFileCount, 2)
     try assertTrue(!mixedData.allEntriesEncrypted, "mixed.zip has an unencrypted file")
     let mixedHTML = HTMLRenderer.renderArchive(mixedData)
-    try assertTrue(mixedHTML.contains("含 2 个加密文件（已置灰）"), "partial encryption should show count footnote")
+    try assertTrue(mixedHTML.contains("2 encrypted files dimmed"), "partial encryption should show count footnote")
 
     // 3. Header-encrypted rendering check (e.g. 7z -mhe=on)
     let hdrEnc = ArchivePreviewData(
@@ -528,7 +529,7 @@ func testArchiveReaderWindowsGBKAndEncryptedZip() throws {
         singleStreamFilter: nil
     )
     let hdrHTML = HTMLRenderer.renderArchive(hdrEnc)
-    try assertTrue(hdrHTML.contains("文件目录已加密，无法预览"), "header-encrypted archive should show clean notice")
+    try assertTrue(hdrHTML.contains("Directory listing is encrypted and cannot be previewed"), "header-encrypted archive should show clean notice")
 }
 
 func testArchiveReaderBoundedLimitsAndStreamBudget() throws {
@@ -552,7 +553,7 @@ func testArchiveReaderBoundedLimitsAndStreamBudget() throws {
     try assertEqual(cappedData.fileCount, 3)
     try assertTrue(cappedData.stoppedByEntryLimit, "should stop at maxEntries=3")
     let cappedHTML = HTMLRenderer.renderArchive(cappedData)
-    try assertTrue(cappedHTML.contains("达到条目上限"), "should emit entry-limit footnote")
+    try assertTrue(cappedHTML.contains("entry limit"), "should emit entry-limit footnote")
 
     let exact = try ArchiveReader.load(url: manyZip, limits: ArchiveScanLimits(maxEntries: 6))
     guard case .archive(let exactData) = exact else {
@@ -585,7 +586,7 @@ func testArchiveReaderBoundedLimitsAndStreamBudget() throws {
     try assertTrue(budgetedData.stoppedByScanBudget, "should stop by compressed stream read budget")
     try assertEqual(budgetedData.fileCount, 1, "should keep first entry discovered before hitting budget")
     let budgetHTML = HTMLRenderer.renderArchive(budgetedData)
-    try assertTrue(budgetHTML.contains("仅扫描前"), "should show compressed-stream scan cap footnote")
+    try assertTrue(budgetHTML.contains("Scanned first"), "should show compressed-stream scan cap footnote")
 }
 
 func testArchiveReaderSingleCompressedStreamsAndEdgeCases() throws {
@@ -619,7 +620,7 @@ func testArchiveReaderSingleCompressedStreamsAndEdgeCases() throws {
     try assertEqual(sqlData.nodes.first?.name, "backup.sql")
     try assertEqual(sqlData.singleStreamFilter, "gzip")
     let sqlHTML = HTMLRenderer.renderArchive(sqlData)
-    try assertTrue(sqlHTML.contains("单文件压缩流"), "should explain single compressed stream")
+    try assertTrue(sqlHTML.contains("Single-file gzip stream"), "should explain single compressed stream")
 
     // 3. Noise-only archive
     let noiseDir = tempDir.appendingPathComponent("noise_only", isDirectory: true)
@@ -633,7 +634,7 @@ func testArchiveReaderSingleCompressedStreamsAndEdgeCases() throws {
     try assertTrue(noiseData.isEmpty, "noise-only archive should have empty visible tree")
     try assertEqual(noiseData.filteredNoiseCount, 1)
     let noiseHTML = HTMLRenderer.renderArchive(noiseData)
-    try assertTrue(noiseHTML.contains("仅包含系统隐藏文件"), "should explain filtered noise when empty")
+    try assertTrue(noiseHTML.contains("Only system metadata files"), "should explain filtered noise when empty")
 
     // 4. Corrupt / unrecognized file renamed .zip
     let corruptURL = tempDir.appendingPathComponent("broken.zip")
@@ -645,6 +646,318 @@ func testArchiveReaderSingleCompressedStreamsAndEdgeCases() throws {
         threwExpected = (err == .unrecognizedFormat)
     }
     try assertTrue(threwExpected, "corrupt non-archive file should throw unrecognizedFormat")
+}
+
+func testCSVParserQuotesGBKAndLimits() throws {
+    let longText = String(repeating: "长", count: 60)
+    let csv = "\u{FEFF}条目号,标题,说明,额外列\n"
+        + "1,\"包含,逗号和\"\"引号\"\"\",\"第一行\n第二行\",extra1\n"
+        + "2,普通文本,\"\(longText)\",extra2\n"
+        + "3,第三条,短,extra3\n"
+    let head = HeadBytesResult(
+        data: Data(csv.utf8),
+        totalFileSize: UInt64(csv.utf8.count),
+        bytesRead: csv.utf8.count,
+        truncatedBySizeLimit: false
+    )
+    let config = SpaceViewerConfig(maxLines: 2, maxSizeKB: 64).effective()
+    let parsed = CSVParser.parse(
+        head: head,
+        fileName: "table.csv.zip",
+        isTSV: false,
+        config: config,
+        maxColumns: 3,
+        maxCellChars: 20,
+        sourceDescription: "From archive: table.csv",
+        totalSizeLabelPrefix: "uncompressed"
+    )
+    try assertEqual(parsed.encodingName, "UTF-8")
+    try assertEqual(parsed.headers?.map(\CSVCell.displayText), ["条目号", "标题", "说明"])
+    try assertEqual(parsed.rows.count, 2)
+    try assertEqual(parsed.displayedColumnCount, 3)
+    try assertEqual(parsed.totalDetectedColumns, 4)
+    try assertTrue(parsed.stoppedByLineLimit, "should stop by max_lines")
+    try assertEqual(parsed.rows[0][1].displayText, "包含,逗号和\"引号\"")
+    try assertEqual(parsed.rows[0][2].displayText, "第一行\n第二行")
+    try assertTrue(parsed.rows[1][2].isTruncated, "long cell should be truncated")
+
+    let html = HTMLRenderer.renderCSV(parsed, config: config)
+    try assertTrue(html.contains("<table class=\"csv-table\">"), "should render monochrome CSV table")
+    try assertTrue(html.contains("cell-expand"), "should render details expansion for truncated cell")
+    try assertTrue(html.contains("From archive: table.csv"), "should include archive origin footnote")
+    try assertTrue(html.contains("Showing 3 of 4 columns"), "should mention clipped columns in footnote")
+
+    // GB18030/GBK decoding + byte-budget partial tail row drop
+    let gbkText = "条目号,标注员,团队\n18,陈琴,整数智能\n19,王娜娜,云杉众测\n20,半截"
+    let gbEncodingRaw = CFStringConvertEncodingToNSStringEncoding(
+        CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+    )
+    let gbData = try unwrap(gbkText.data(using: String.Encoding(rawValue: gbEncodingRaw)), "encode GB18030")
+    let gbkHead = HeadBytesResult(
+        data: gbData,
+        totalFileSize: 4096,
+        bytesRead: gbData.count,
+        truncatedBySizeLimit: true
+    )
+    let gbkParsed = CSVParser.parse(head: gbkHead, fileName: "gbk.csv.zip", config: config)
+    try assertEqual(gbkParsed.encodingName, "GB18030/GBK")
+    try assertEqual(gbkParsed.headers?.map(\CSVCell.displayText), ["条目号", "标注员", "团队"])
+    try assertEqual(gbkParsed.rows.count, 2, "truncated partial tail row should be dropped cleanly")
+    try assertEqual(gbkParsed.rows[0].map(\CSVCell.displayText), ["18", "陈琴", "整数智能"])
+    let gbkHTML = HTMLRenderer.renderCSV(gbkParsed, config: config)
+    try assertTrue(gbkHTML.contains("GB18030/GBK"), "should show encoding in footnote when non-UTF-8")
+}
+
+func testArchiveSingleFileJSONLZipAndCSVZip() throws {
+    let tempDir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    let quoted = tempDir.path.replacingOccurrences(of: "'", with: "'\\''")
+    let effective = SpaceViewerConfig(maxLines: 2, maxSizeKB: 64).effective()
+
+    // 1. Single-file books.jsonl.zip with Finder __MACOSX noise -> directly previewed as JSONL
+    let jsonlWork = tempDir.appendingPathComponent("jsonl_zip_src", isDirectory: true)
+    try FileManager.default.createDirectory(at: jsonlWork.appendingPathComponent("__MACOSX"), withIntermediateDirectories: true)
+    let jsonlBody = "{\"isbn\":\"1\",\"title\":\"中文第一条\"}\n{\"isbn\":\"2\",\"title\":\"中文第二条\"}\n{\"isbn\":\"3\",\"title\":\"跳过\"}\n"
+    try Data(jsonlBody.utf8).write(to: jsonlWork.appendingPathComponent("books.jsonl"))
+    try Data("appledouble".utf8).write(to: jsonlWork.appendingPathComponent("__MACOSX/._books.jsonl"))
+    try runShell("cd '\(quoted)/jsonl_zip_src' && zip -q -r ../books.jsonl.zip .")
+
+    let jsonlZipContent = try ArchiveReader.load(url: tempDir.appendingPathComponent("books.jsonl.zip"), config: effective)
+    guard case .jsonl(let parsedJSONL) = jsonlZipContent else {
+        throw TestFailure(description: "books.jsonl.zip should route directly to JSONL preview")
+    }
+    try assertEqual(parsedJSONL.records.count, 2)
+    try assertTrue(parsedJSONL.stoppedByLineLimit, "should respect max_lines inside jsonl.zip")
+    try assertEqual(parsedJSONL.sourceDescription, "From archive: books.jsonl")
+    let jsonlZipHTML = HTMLRenderer.renderJSONL(parsedJSONL, config: effective)
+    try assertTrue(jsonlZipHTML.contains("中文第一条"), "should format UTF-8 JSONL from zip")
+    try assertTrue(jsonlZipHTML.contains("From archive: books.jsonl"), "should include archive source footnote")
+
+    // 2. Single-file CSV wrapped inside a single directory + .DS_Store -> directly previewed as CSV
+    let csvWork = tempDir.appendingPathComponent("csv_zip_src/export", isDirectory: true)
+    try FileManager.default.createDirectory(at: csvWork, withIntermediateDirectories: true)
+    let csvBody = "条目号,标注员,状态\n18,陈琴,已标注\n21,王娜娜,已标注\n25,吴念,待审\n"
+    try Data(csvBody.utf8).write(to: csvWork.appendingPathComponent("report.csv"))
+    try Data("ds".utf8).write(to: tempDir.appendingPathComponent("csv_zip_src/.DS_Store"))
+    try runShell("cd '\(quoted)/csv_zip_src' && zip -q -r ../report.csv.zip .")
+
+    let csvZipContent = try ArchiveReader.load(url: tempDir.appendingPathComponent("report.csv.zip"), config: effective)
+    guard case .csv(let parsedCSV) = csvZipContent else {
+        throw TestFailure(description: "report.csv.zip should route directly to CSV preview")
+    }
+    try assertEqual(parsedCSV.headers?.map(\CSVCell.displayText), ["条目号", "标注员", "状态"])
+    try assertEqual(parsedCSV.rows.count, 2)
+    try assertTrue(parsedCSV.stoppedByLineLimit, "should respect max_lines inside csv.zip")
+    try assertEqual(parsedCSV.sourceDescription, "From archive: export/report.csv")
+    let csvZipHTML = HTMLRenderer.renderCSV(parsedCSV, config: effective)
+    try assertTrue(csvZipHTML.contains("From archive: export/report.csv"), "should show wrapped entry path in footnote")
+    try assertTrue(csvZipHTML.contains("陈琴"), "should render Chinese CSV cells from zip")
+
+    // 3. Single-file compressed stream: report.csv.gz -> directly previewed as CSV
+    try Data(csvBody.utf8).write(to: tempDir.appendingPathComponent("stream.csv"))
+    try runShell("cd '\(quoted)' && gzip -c stream.csv > stream.csv.gz")
+    let gzCSVContent = try ArchiveReader.load(url: tempDir.appendingPathComponent("stream.csv.gz"), config: effective)
+    guard case .csv(let gzCSV) = gzCSVContent else {
+        throw TestFailure(description: "stream.csv.gz should route directly to CSV preview")
+    }
+    try assertEqual(gzCSV.rows.count, 2)
+    try assertEqual(gzCSV.sourceDescription, "From gzip stream")
+
+    // 4. Multi-file archive containing CSV + JSONL -> must stay as archive directory tree
+    let multiWork = tempDir.appendingPathComponent("multi_src", isDirectory: true)
+    try FileManager.default.createDirectory(at: multiWork, withIntermediateDirectories: true)
+    try Data(csvBody.utf8).write(to: multiWork.appendingPathComponent("a.csv"))
+    try Data(jsonlBody.utf8).write(to: multiWork.appendingPathComponent("b.jsonl"))
+    try runShell("cd '\(quoted)/multi_src' && zip -q -r ../multi.zip .")
+
+    let multiContent = try ArchiveReader.load(url: tempDir.appendingPathComponent("multi.zip"), config: effective)
+    guard case .archive(let multiArchive) = multiContent else {
+        throw TestFailure(description: "multi.zip with 2 files should remain an archive tree preview")
+    }
+    try assertEqual(multiArchive.fileCount, 2)
+
+    // 5. Encrypted single-file CSV zip -> must remain encrypted archive tree without error
+    let encWork = tempDir.appendingPathComponent("enc_csv_src", isDirectory: true)
+    try FileManager.default.createDirectory(at: encWork, withIntermediateDirectories: true)
+    try Data(csvBody.utf8).write(to: encWork.appendingPathComponent("secret.csv"))
+    try runShell("cd '\(quoted)/enc_csv_src' && zip -q -P pass123 ../secret.csv.zip secret.csv")
+
+    let encContent = try ArchiveReader.load(url: tempDir.appendingPathComponent("secret.csv.zip"), config: effective)
+    guard case .archive(let encArchive) = encContent else {
+        throw TestFailure(description: "encrypted secret.csv.zip should remain an encrypted archive tree")
+    }
+    try assertTrue(encArchive.allEntriesEncrypted, "encrypted single-file csv.zip should stay muted")
+}
+
+func testPreviewSizeEstimatorContentHuggingAndBounds() throws {
+    let config = SpaceViewerConfig.default.effective()
+
+    // 1. JSONL: empty -> compact, short -> compact, typical books -> tighter width & tall height, wide -> clamped
+    let emptyJSONL = JSONLFormatter.format(
+        head: HeadLinesResult(lines: [], totalFileSize: 0, bytesRead: 0, stoppedByLineLimit: false, stoppedBySizeLimit: false, hasMoreData: false),
+        fileName: "empty.jsonl",
+        config: config
+    )
+    try assertEqual(PreviewSizeEstimator.estimateJSONL(emptyJSONL, config: config), PreviewSizeEstimator.emptySize)
+
+    let shortLine = HeadLine(lineNumber: 1, data: Data(#"{"id":1,"ok":true}"#.utf8), truncatedByLineLimit: false, truncatedBySizeLimit: false)
+    let shortJSONL = JSONLFormatter.format(
+        head: HeadLinesResult(lines: [shortLine], totalFileSize: 18, bytesRead: 18, stoppedByLineLimit: false, stoppedBySizeLimit: false, hasMoreData: false),
+        fileName: "short.jsonl",
+        config: config
+    )
+    let shortJSONLSize = PreviewSizeEstimator.estimateJSONL(shortJSONL, config: config)
+    try assertEqual(shortJSONLSize.width, 460.0, "short JSONL should hug min width")
+    try assertEqual(shortJSONLSize.height, 260.0, "short JSONL should hug min height")
+
+    var tallLines: [HeadLine] = []
+    for i in 1...12 {
+        let payload = #"{"isbn":"9787547714416","uri":"tos://dev-bucket/徐洋/pdf/data/book_1886_20261207/pdf/9787547714416.pdf","title":"中文书名 \#(i)"}"#
+        tallLines.append(HeadLine(lineNumber: i, data: Data(payload.utf8), truncatedByLineLimit: false, truncatedBySizeLimit: false))
+    }
+    let tallJSONL = JSONLFormatter.format(
+        head: HeadLinesResult(lines: tallLines, totalFileSize: 2048, bytesRead: 2048, stoppedByLineLimit: false, stoppedBySizeLimit: false, hasMoreData: false),
+        fileName: "books.jsonl",
+        config: config
+    )
+    let tallJSONLSize = PreviewSizeEstimator.estimateJSONL(tallJSONL, config: config)
+    try assertTrue(tallJSONLSize.width >= 620 && tallJSONLSize.width <= 760, "typical JSONL should hug record width without excess right whitespace (got \(tallJSONLSize.width))")
+    try assertEqual(tallJSONLSize.height, 880.0, "multi-record JSONL should expand to tall portrait comfort")
+
+    // 2. Markdown: short note -> compact, long prose -> 760x880, wide code block -> wider up to 860
+    let shortMD = MarkdownFormatter.render(markdown: "# 纪要\n\n- 确认发布\n- 更新文档\n", fileName: "note.md")
+    let shortMDSize = PreviewSizeEstimator.estimateMarkdown(shortMD)
+    try assertEqual(shortMDSize.width, 500.0, "short Markdown note should open compactly")
+    try assertTrue(shortMDSize.height <= 320.0, "short Markdown note should not waste vertical space (got \(shortMDSize.height))")
+
+    let longParagraph = String(repeating: "这是一段用于测试长文档排版的 Markdown 正文内容。", count: 8) + "\n\n"
+    let longMD = MarkdownFormatter.render(markdown: "# 长文档\n\n" + String(repeating: longParagraph, count: 14), fileName: "doc.md")
+    let longMDSize = PreviewSizeEstimator.estimateMarkdown(longMD)
+    try assertEqual(longMDSize.width, 760.0, "standard prose Markdown should hug 760px measure without dead side margins")
+    try assertEqual(longMDSize.height, 880.0, "long Markdown should expand to 880px height")
+
+    let wideCodeLine = "let veryLongConfigurationIdentifier = SpaceViewerPreviewConfiguration(maxLines: 100, maxSizeKB: 512, enableArchiveDirectPreview: true)"
+    let wideCodeMD = MarkdownFormatter.render(markdown: "```swift\n\(wideCodeLine)\n```\n", fileName: "code.md")
+    let wideCodeMDSize = PreviewSizeEstimator.estimateMarkdown(wideCodeMD)
+    try assertTrue(wideCodeMDSize.width > 760.0 && wideCodeMDSize.width <= 860.0, "wide code Markdown should widen smoothly up to 860px (got \(wideCodeMDSize.width))")
+
+    // 3. Archive: encrypted/empty -> 420x220, short -> compact width, deep/long -> wider & tall
+    let hdrEnc = ArchivePreviewData(
+        fileName: "locked.7z",
+        formatName: "7-Zip",
+        totalArchiveSize: 1024,
+        nodes: [],
+        fileCount: 0,
+        folderCount: 0,
+        encryptedFileCount: 0,
+        allEntriesEncrypted: true,
+        isHeaderEncrypted: true,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 64,
+        singleStreamFilter: nil
+    )
+    try assertEqual(PreviewSizeEstimator.estimateArchive(hdrEnc), PreviewCanvasSize(width: 420, height: 220))
+
+    let smallNodes = [
+        ArchiveTreeNode(name: "README.md", kind: .file, size: 1024),
+        ArchiveTreeNode(name: "main.swift", kind: .file, size: 2048)
+    ]
+    let smallArchive = ArchivePreviewData(
+        fileName: "small.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 2048,
+        nodes: smallNodes,
+        fileCount: 2,
+        folderCount: 0,
+        encryptedFileCount: 0,
+        allEntriesEncrypted: false,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 2048,
+        singleStreamFilter: nil
+    )
+    let smallArchiveSize = PreviewSizeEstimator.estimateArchive(smallArchive)
+    try assertEqual(smallArchiveSize.width, 440.0, "small archive should avoid giant blank gap between name and size")
+    try assertEqual(smallArchiveSize.height, 240.0, "small archive should stay compact vertically")
+
+    let manyNodes = (1...45).map { idx in
+        ArchiveTreeNode(name: "dataset_partition_2026_12_batch_\(idx)_normalized.parquet", kind: .file, size: UInt64(idx * 4096))
+    }
+    let bigArchive = ArchivePreviewData(
+        fileName: "big.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 409600,
+        nodes: manyNodes,
+        fileCount: 45,
+        folderCount: 0,
+        encryptedFileCount: 0,
+        allEntriesEncrypted: false,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 409600,
+        singleStreamFilter: nil
+    )
+    let bigArchiveSize = PreviewSizeEstimator.estimateArchive(bigArchive)
+    try assertTrue(bigArchiveSize.width > smallArchiveSize.width && bigArchiveSize.width <= 780.0, "longer archive names should hug content within bounds (got \(bigArchiveSize.width))")
+    try assertEqual(bigArchiveSize.height, 880.0, "many-entry archive should expand to tall height")
+
+    let deepNode = ArchiveTreeNode(
+        name: "workspace_archive_root",
+        kind: .directory,
+        children: [
+            ArchiveTreeNode(
+                name: "sub_folder_level_1",
+                kind: .directory,
+                children: [
+                    ArchiveTreeNode(
+                        name: "sub_folder_level_2",
+                        kind: .directory,
+                        children: [
+                            ArchiveTreeNode(name: "very_long_chinese_and_english_dataset_report_2026_12_10_中文汇总报告_final.parquet", kind: .file, size: 10_485_760)
+                        ]
+                    )
+                ]
+            )
+        ]
+    )
+    let deepArchive = ArchivePreviewData(
+        fileName: "deep.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 10_485_760,
+        nodes: [deepNode],
+        fileCount: 1,
+        folderCount: 3,
+        encryptedFileCount: 0,
+        allEntriesEncrypted: false,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 10_485_760,
+        singleStreamFilter: nil
+    )
+    let deepArchiveSize = PreviewSizeEstimator.estimateArchive(deepArchive)
+    try assertTrue(deepArchiveSize.width >= 580.0 && deepArchiveSize.width <= 780.0, "deeply nested wide archive should widen smoothly without excessive margin (got \(deepArchiveSize.width))")
+
+    // 4. CSV: empty -> emptySize, non-empty -> hugs column widths & tall height
+    let csvLines = (1...50).map { i in
+        "s3://tcao-video-15m/000388/Data/100011001\(i).mp4,s3://tcao-video-15m/000388/Data/161311001\(i).mp4,0.99196047"
+    }
+    let csvText = "source_path,duplicate_of,cosine_similarity\n" + csvLines.joined(separator: "\n") + "\n"
+    let csvParsed = CSVParser.parse(
+        head: HeadBytesResult(data: Data(csvText.utf8), totalFileSize: UInt64(csvText.utf8.count), bytesRead: csvText.utf8.count, truncatedBySizeLimit: false),
+        fileName: "duplicates.csv.zip",
+        config: config
+    )
+    let csvSize = PreviewSizeEstimator.estimateCSV(csvParsed)
+    try assertTrue(csvSize.width >= 560 && csvSize.width <= 760, "3-col CSV should hug columns tightly (got \(csvSize.width))")
+    try assertEqual(csvSize.height, 880.0, "50-row CSV should open tall")
 }
 
 let cases: [(String, () throws -> Void)] = [
@@ -663,7 +976,10 @@ let cases: [(String, () throws -> Void)] = [
     ("testArchiveReaderZipTarTarGzAnd7zRealArchives", testArchiveReaderZipTarTarGzAnd7zRealArchives),
     ("testArchiveReaderWindowsGBKAndEncryptedZip", testArchiveReaderWindowsGBKAndEncryptedZip),
     ("testArchiveReaderBoundedLimitsAndStreamBudget", testArchiveReaderBoundedLimitsAndStreamBudget),
-    ("testArchiveReaderSingleCompressedStreamsAndEdgeCases", testArchiveReaderSingleCompressedStreamsAndEdgeCases)
+    ("testArchiveReaderSingleCompressedStreamsAndEdgeCases", testArchiveReaderSingleCompressedStreamsAndEdgeCases),
+    ("testCSVParserQuotesGBKAndLimits", testCSVParserQuotesGBKAndLimits),
+    ("testArchiveSingleFileJSONLZipAndCSVZip", testArchiveSingleFileJSONLZipAndCSVZip),
+    ("testPreviewSizeEstimatorContentHuggingAndBounds", testPreviewSizeEstimatorContentHuggingAndBounds)
 ]
 
 var failed = 0
