@@ -1,36 +1,40 @@
 # SpaceViewer
 
-极简的 macOS 原生 Quick Look（空格预览）插件，专为大体积 `.jsonl` 文件设计。
+English | [简体中文](docs/README-zh.md)
 
-在 Finder 中选中 `.jsonl` 按空格，即可瞬间以 Apple 原生风格查看文件头部的格式化内容，不再只看到一个空白图标，同时完全保留你原有的默认打开方式（如 Sublime Text）。
+A minimal, native macOS Quick Look extension for instant, head-only previews of large `.jsonl` files.
 
-## 核心特性
+Select any `.jsonl` file in Finder and press **Space** to view cleanly formatted records in native Apple typography—without waiting for huge files to load and without changing your default Open With app (such as Sublime Text).
 
-* **流式头部读取**：仅按字节流读取文件开头，受 `max_lines`（最大预览行数）与 `max_size_kb`（最大读取大小）双重限制，内置单行字节保护，几百 MB / GB 级大文件也能秒开不卡顿。
-* **Apple 原生纯净风格**：逐条 4 空格缩进、完整保留原始字段顺序、中文及 Emoji 原样展示（自动解码 `\uXXXX`、不转义 `/`）、统一 Apple 默认字体颜色并自动适配系统深/浅色模式；遇到坏行或截断时优雅降级提示。
-* **不更改原有打开方式**：不抢占文件关联，安装时自动保留系统里原有的 `.jsonl` 默认打开应用与图标。
-* **极简设置界面**：打开 `/Applications/SpaceViewer.app` 可一键开关预览托管、调整 `max_lines` 和 `max_size_kb`，修改后下次按空格立即生效。
-* **零 Xcode IDE 依赖**：纯原生 Swift 实现、无第三方依赖，只需 macOS Command Line Tools 即可一键编译安装。
+## Features
 
-## 环境要求
+* **Bounded head-only streaming**: Reads only the beginning of a file, capped by both `max_lines` and `max_size_kb` (plus a built-in per-line safety limit), so multi-GB `.jsonl` files open instantaneously without triggering Quick Look memory limits.
+* **Apple-native minimalism**: Pretty-printed with 4-space indentation, original key order preserved, Unicode escapes (`\uXXXX` including CJK and emoji) decoded naturally, `/` left unescaped, and monochrome Apple system text colors that adapt automatically to Light and Dark Mode. Malformed or truncated lines degrade gracefully with subtle footnotes.
+* **Preserves existing file associations**: Never hijacks `.jsonl` default open-with apps or file icons—your existing editor binding (e.g. Sublime Text) stays intact.
+* **Minimal settings window**: Open `/Applications/SpaceViewer.app` to toggle `.jsonl` Quick Look previews on or off and adjust `max_lines` and `max_size_kb`. Changes take effect on the very next Spacebar preview.
+* **Pure Swift, zero Xcode IDE required**: No third-party dependencies. Builds, ad-hoc signs, and installs cleanly using only Apple Command Line Tools.
 
-* macOS 13.0+（已在 macOS 27 / Apple Silicon 实测通过）
-* Apple Command Line Tools（`xcode-select --install`）
+## Requirements
 
-## 快速安装
+* macOS 13.0+ (tested on Apple Silicon / macOS 27)
+* Apple Command Line Tools (`xcode-select --install`)
+
+## Quick Install
 
 ```bash
+git clone https://github.com/lynn4am/space-viewer.git
+cd space-viewer
 chmod +x scripts/*.sh
 ./scripts/install.sh
 ```
 
-安装完成后：
-1. 在 Finder 中选中任意 `.jsonl` 文件，按 **空格键** 即可预览。
-2. 打开 `/Applications/SpaceViewer.app` 可切换预览托管开关或修改限制参数。
+After installation:
+1. Select any `.jsonl` file in Finder and press **Space** to preview.
+2. Open `/Applications/SpaceViewer.app` to toggle the preview extension or adjust limits.
 
-## 配置文件
+## Configuration
 
-配置文件路径：`~/.config/space-viewer/config.json`（与设置界面实时同步，修改后下次按空格立即生效）：
+Settings are stored in `~/.config/space-viewer/config.json` (synced live with the settings window; manual edits also take effect on the next preview):
 
 ```json
 {
@@ -39,49 +43,51 @@ chmod +x scripts/*.sh
 }
 ```
 
-* `max_lines`：最多预览的记录条数（默认 `100`，范围 `1 ~ 10000`）。
-* `max_size_kb`：最多从文件头读取的字节大小，单位 KB（默认 `512`，范围 `4 ~ 16384`）。手动编辑配置时也兼容 `"max_size": "256KB"` / `"1MB"` 或字节整数写法。
+* `max_lines`: Maximum number of JSONL records to preview (default `100`, range `1–10000`).
+* `max_size_kb`: Maximum bytes to read from the head of the file in KB (default `512`, range `4–16384`). Hand-edited configs also accept `"max_size": "256KB"`, `"1MB"`, or an integer byte count.
 
-## 项目结构
+## Project Structure
 
 ```text
 space-viewer/
-├── Package.swift                                  # SwiftPM 工程定义
+├── Package.swift                                  # SwiftPM targets (SpaceViewerCore, SpaceViewerApp, SpaceViewerTests)
 ├── Sources/
-│   ├── SpaceViewerCore/                           # 共享核心库（配置、流式读取、JSONL 格式化、HTML 渲染）
-│   ├── JSONLPreviewExtension/                     # 沙盒化的 Quick Look Preview Extension (.appex)
-│   └── SpaceViewerApp/                            # 极简 SwiftUI 设置宿主应用 + pluginkit 开关管理
+│   ├── SpaceViewerCore/                           # Shared extension-safe core (config, streaming reader, JSONL formatter, HTML renderer)
+│   ├── JSONLPreviewExtension/                     # Sandboxed QLPreviewProvider (.appex)
+│   └── SpaceViewerApp/                            # Minimal SwiftUI settings app & pluginkit manager
 ├── Resources/
-│   ├── App/                                       # 宿主 App Info.plist 与 AppIcon.icns
-│   └── JSONLPreview/                              # 扩展 Info.plist 与沙盒 Entitlements.plist
-├── Tests/SpaceViewerTests/                        # 核心模块单元测试
-└── scripts/                                       # build.sh / install.sh / uninstall.sh
+│   ├── App/                                       # Host app Info.plist and AppIcon.icns
+│   └── JSONLPreview/                              # Extension Info.plist and sandbox Entitlements.plist
+├── Tests/SpaceViewerTests/                        # Standalone unit test suite (CommandLineTools-safe)
+├── scripts/                                       # build.sh, install.sh, uninstall.sh
+└── docs/
+    └── README-zh.md                               # Chinese documentation
 ```
 
-## 开发与调试
+## Development & Diagnostics
 
 ```bash
-# 运行核心单元测试
+# Run unit tests
 swift run SpaceViewerTests
 
-# 仅编译打包到 ./build/SpaceViewer.app
+# Build release app bundle into ./build/SpaceViewer.app
 ./scripts/build.sh
 
-# 查看扩展注册与启用状态（+ 表示已启用，- 表示已停用）
+# Check extension registration and enabled state ('+' = enabled, '-' = disabled)
 pluginkit -m -v -i com.spaceviewer.app.jsonl-preview
 
-# 手动刷新 Quick Look 缓存
+# Refresh Quick Look daemon and cache
 qlmanage -r && qlmanage -r cache
 
-# 命令行测试预览并查看扩展日志
+# Preview via CLI and inspect extension logs
 qlmanage -p /path/to/sample.jsonl
 /usr/bin/log show --last 30s --predicate 'subsystem BEGINSWITH "com.spaceviewer.app"' --style compact
 ```
 
-## 卸载
+## Uninstall
 
 ```bash
 ./scripts/uninstall.sh
 ```
 
-卸载会停用并注销 Quick Look 扩展、删除 `/Applications/SpaceViewer.app` 并刷新缓存；`~/.config/space-viewer/config.json` 会保留，如需彻底清理可手动删除。
+This disables and unregisters the Quick Look extension, removes `/Applications/SpaceViewer.app`, and resets the Quick Look cache. Your config file at `~/.config/space-viewer/config.json` is left untouched (remove it manually if desired).
