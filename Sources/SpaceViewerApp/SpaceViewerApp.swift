@@ -31,6 +31,7 @@ final class SettingsViewModel: ObservableObject {
     @Published var config: SpaceViewerConfig
     @Published var isJSONLEnabled: Bool
     @Published var isMarkdownEnabled: Bool
+    @Published var isArchiveEnabled: Bool
     @Published var statusMessage: String = "修改自动生效 · 不更改默认打开方式"
     @Published var statusIsError: Bool = false
 
@@ -41,6 +42,7 @@ final class SettingsViewModel: ObservableObject {
         self.config = ConfigStore.load()
         self.isJSONLEnabled = PluginManager.queryState(for: .jsonl).isEffectivelyEnabled
         self.isMarkdownEnabled = PluginManager.queryState(for: .markdown).isEffectivelyEnabled
+        self.isArchiveEnabled = PluginManager.queryState(for: .archive).isEffectivelyEnabled
     }
 
     func setExtensionEnabled(_ enabled: Bool, for ext: PreviewExtension) {
@@ -65,6 +67,8 @@ final class SettingsViewModel: ObservableObject {
             isJSONLEnabled = enabled
         case .markdown:
             isMarkdownEnabled = enabled
+        case .archive:
+            isArchiveEnabled = enabled
         }
     }
 
@@ -106,7 +110,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("SpaceViewer")
                         .font(.headline)
-                    Text("JSONL · Markdown 快速查看插件")
+                    Text("JSONL · Markdown · 压缩包快速查看插件")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                 }
@@ -131,6 +135,14 @@ struct SettingsView: View {
                         set: { vm.setExtensionEnabled($0, for: .markdown) }
                     )) {
                         Text("启用 .md 预览")
+                    }
+                    .toggleStyle(.switch)
+
+                    Toggle(isOn: Binding(
+                        get: { vm.isArchiveEnabled },
+                        set: { vm.setExtensionEnabled($0, for: .archive) }
+                    )) {
+                        Text("启用 .zip / .7z / .tar 预览")
                     }
                     .toggleStyle(.switch)
                 }
@@ -180,7 +192,7 @@ struct SettingsView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
-        .frame(width: 390, height: 342)
+        .frame(width: 390, height: 378)
         .onChange(of: vm.config) { _ in
             vm.saveConfig()
         }

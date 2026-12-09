@@ -4,6 +4,7 @@ import SpaceViewerCore
 enum PreviewExtension: CaseIterable {
     case jsonl
     case markdown
+    case archive
 
     var bundleID: String {
         switch self {
@@ -11,6 +12,8 @@ enum PreviewExtension: CaseIterable {
             return SpaceViewerConstants.jsonlExtensionBundleID
         case .markdown:
             return SpaceViewerConstants.markdownExtensionBundleID
+        case .archive:
+            return SpaceViewerConstants.archiveExtensionBundleID
         }
     }
 
@@ -20,6 +23,8 @@ enum PreviewExtension: CaseIterable {
             return "Contents/PlugIns/JSONLPreview.appex"
         case .markdown:
             return "Contents/PlugIns/MarkdownPreview.appex"
+        case .archive:
+            return "Contents/PlugIns/ArchivePreview.appex"
         }
     }
 
@@ -29,6 +34,8 @@ enum PreviewExtension: CaseIterable {
             return ".jsonl"
         case .markdown:
             return ".md"
+        case .archive:
+            return "压缩包"
         }
     }
 }
