@@ -2,18 +2,19 @@
 
 English | [简体中文](docs/README-zh.md)
 
-A minimal, native macOS Quick Look extension suite for instant previews of `.jsonl` and Markdown (`.md`) files.
+A minimal, native macOS Quick Look extension suite for instant previews of `.jsonl`, Markdown (`.md`), and archive (`.zip`, `.7z`, `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`) files.
 
-Select any `.jsonl` or `.md` file in Finder and press **Space** to view cleanly rendered output in native Apple typography—without waiting for huge files to load and without changing your default Open With app (such as Sublime Text or Typora).
+Select any `.jsonl`, `.md`, or supported archive in Finder and press **Space** to view cleanly rendered output in native Apple typography—without waiting for huge files to load and without changing your default Open With app (such as Sublime Text or Typora).
 
 ## Features
 
 * **Bounded head-only streaming**: Reads only the beginning of a file, capped by `max_size_kb` (plus `max_lines` and a built-in per-line safety limit for `.jsonl`), so huge files open instantaneously without triggering Quick Look memory limits.
 * **Clean `.jsonl` formatting**: Pretty-printed with 4-space indentation, original key order preserved, Unicode escapes (`\uXXXX` including CJK and emoji) decoded naturally, and `/` left unescaped. Malformed or truncated lines degrade gracefully with subtle footnotes.
 * **Editorial Markdown rendering**: Pure-Swift CommonMark + GFM rendering powered by macOS `Foundation` (`AttributedString` AST → semantic HTML) with YAML frontmatter cards, aligned GFM tables, monochrome task lists, GitHub/Obsidian callouts, quiet fenced code language labels, and graceful monochrome placeholder cards for sandboxed local/remote images (while inline `data:image/...` URIs render directly).
+* **Minimalist archive tree preview**: Powered by macOS's built-in `libarchive.2.dylib` with zero third-party dependencies. Supports `.zip`, `.7z`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2`, and `.tar.xz`/`.txz` via a clean monochrome `<details>` static HTML directory tree with hairline guides, automatic Windows Chinese (GB18030) filename fallback, Finder noise filtering (`__MACOSX/`, `.DS_Store`, `._*`), muted gray rendering for encrypted items, bounded compressed-stream scanning, and seamless head-only JSONL preview for `.jsonl.gz` / `.jsonl.bz2` / `.jsonl.xz`.
 * **Apple-native minimalism**: Monochrome Apple system text colors that adapt automatically to Light and Dark Mode—no colored badges, no IDE rainbow clutter, and responsive reading margins for both Spacebar popovers and Finder's Preview pane.
-* **Preserves existing file associations**: Never hijacks `.jsonl` or `.md` default open-with apps or file icons—your existing editor bindings stay intact.
-* **Independent per-format toggles**: Open `/Applications/SpaceViewer.app` to toggle `.jsonl` and `.md` previews independently and adjust `max_lines` and `max_size_kb`. Disabling a format cleanly restores macOS's native Quick Look behavior.
+* **Preserves existing file associations**: Never hijacks `.jsonl`, `.md`, or archive default open-with apps or file icons—your existing editor and archiver bindings stay intact.
+* **Independent per-format toggles**: Open `/Applications/SpaceViewer.app` to toggle `.jsonl`, `.md`, and archive previews independently and adjust `max_lines` and `max_size_kb`. Disabling a format cleanly restores macOS's native Quick Look behavior.
 * **Pure Swift, zero Xcode IDE required**: No third-party dependencies. Builds, ad-hoc signs, and installs cleanly using only Apple Command Line Tools.
 
 ## Requirements
@@ -31,7 +32,7 @@ chmod +x scripts/*.sh
 ```
 
 After installation:
-1. Select any `.jsonl` or `.md` file in Finder and press **Space** to preview.
+1. Select any `.jsonl`, `.md`, or archive (`.zip`, `.7z`, `.tar`, `.tar.gz`, etc.) file in Finder and press **Space** to preview.
 2. Open `/Applications/SpaceViewer.app` to toggle each preview extension or adjust limits.
 
 ## Configuration
@@ -54,14 +55,16 @@ Settings are stored in `~/.config/space-viewer/config.json` (synced live with th
 space-viewer/
 ├── Package.swift                                  # SwiftPM targets (SpaceViewerCore, SpaceViewerApp, SpaceViewerTests)
 ├── Sources/
-│   ├── SpaceViewerCore/                           # Shared extension-safe core (config, streaming reader, JSONL & Markdown formatters, HTML renderer)
+│   ├── SpaceViewerCore/                           # Shared extension-safe core (config, streaming reader, JSONL / Markdown / Archive formatters, HTML renderer)
 │   ├── JSONLPreviewExtension/                     # Sandboxed QLPreviewProvider for .jsonl (.appex)
 │   ├── MarkdownPreviewExtension/                  # Sandboxed QLPreviewProvider for .md (.appex)
+│   ├── ArchivePreviewExtension/                   # Sandboxed QLPreviewProvider for .zip/.7z/.tar* (.appex)
 │   └── SpaceViewerApp/                            # Minimal SwiftUI settings app & pluginkit manager
 ├── Resources/
 │   ├── App/                                       # Host app Info.plist and AppIcon.icns
 │   ├── JSONLPreview/                              # JSONL extension Info.plist and sandbox Entitlements.plist
-│   └── MarkdownPreview/                           # Markdown extension Info.plist and sandbox Entitlements.plist
+│   ├── MarkdownPreview/                           # Markdown extension Info.plist and sandbox Entitlements.plist
+│   └── ArchivePreview/                            # Archive extension Info.plist and sandbox Entitlements.plist
 ├── Tests/SpaceViewerTests/                        # Standalone unit test suite (CommandLineTools-safe)
 ├── scripts/                                       # build.sh, install.sh, uninstall.sh
 └── docs/
@@ -80,6 +83,7 @@ swift run SpaceViewerTests
 # Check extension registration and enabled state ('+' = enabled, '-' = disabled)
 pluginkit -m -v -i com.spaceviewer.app.jsonl-preview
 pluginkit -m -v -i com.spaceviewer.app.markdown-preview
+pluginkit -m -v -i com.spaceviewer.app.archive-preview
 
 # Refresh Quick Look daemon and cache
 qlmanage -r && qlmanage -r cache
@@ -87,6 +91,7 @@ qlmanage -r && qlmanage -r cache
 # Preview via CLI and inspect extension logs
 qlmanage -p /path/to/sample.jsonl
 qlmanage -p /path/to/README.md
+qlmanage -p /path/to/archive.zip
 /usr/bin/log show --last 30s --predicate 'subsystem BEGINSWITH "com.spaceviewer.app"' --style compact
 ```
 
@@ -96,4 +101,4 @@ qlmanage -p /path/to/README.md
 ./scripts/uninstall.sh
 ```
 
-This disables and unregisters both Quick Look extensions, removes `/Applications/SpaceViewer.app`, and resets the Quick Look cache. Your config file at `~/.config/space-viewer/config.json` is left untouched (remove it manually if desired).
+This disables and unregisters all SpaceViewer Quick Look extensions, removes `/Applications/SpaceViewer.app`, and resets the Quick Look cache. Your config file at `~/.config/space-viewer/config.json` is left untouched (remove it manually if desired).

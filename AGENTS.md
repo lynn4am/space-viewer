@@ -4,21 +4,21 @@ Engineering guidelines and macOS Quick Look architecture notes for `space-viewer
 
 ## Product Scope & Design Principles
 
-SpaceViewer is a lightweight, native macOS Quick Look Preview Extension suite focused on fast, bounded head-only previews of `.jsonl` and Markdown (`.md`) files.
+SpaceViewer is a lightweight, native macOS Quick Look Preview Extension suite focused on fast, bounded previews of `.jsonl`, Markdown (`.md`), and archive (`.zip`, `.7z`, `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`) files.
 
 Keep these core product invariants intact when making changes:
 
 1. **Apple-native minimalism**
    - Preview output uses monochrome Apple system text colors (`#1d1d1f` light / `#f5f5f7` dark) on clean system backgrounds—no top summary toolbar, no colored badges, and no multi-color IDE syntax highlighting.
    - Only show subtle secondary-gray footnotes when a file is actually truncated or falls back from malformed input.
-   - Keep the SwiftUI host settings window compact and uncluttered: expose only the per-format preview toggles (`.jsonl`, `.md`), `max_lines`, `max_size_kb`, and reset-to-defaults. Keep internal safety defaults (4-space indentation, `128 KB` single-line cap, `13 px` JSONL font) out of the UI unless explicitly requested.
+   - Keep the SwiftUI host settings window compact and uncluttered: expose only the per-format preview toggles (`.jsonl`, `.md`, archive), `max_lines`, `max_size_kb`, and reset-to-defaults. Keep internal safety defaults (4-space indentation, `128 KB` single-line cap, `13 px` JSONL font, `1000` archive entry cap, `16 MB` / `0.8 s` compressed archive scan budget) out of the UI unless explicitly requested.
 2. **Never hijack default file associations**
    - `Resources/App/Info.plist` must **not** declare `CFBundleDocumentTypes` claiming Editor/Viewer roles for `.jsonl` or `.md`.
    - Preserve any pre-existing user default open-with app for `.jsonl` (e.g. Sublime Text) across dynamic → declared UTI registration (handled in `scripts/install.sh`).
    - Do **not** declare a custom UTI for Markdown; bind `MarkdownPreview.appex` directly to macOS's built-in `net.daringfireball.markdown` (plus common aliases `public.markdown`, `net.ia.markdown`, `io.typora.markdown`).
 3. **Bounded head-only I/O (Quick Look OOM safety)**
    - macOS Quick Look extensions run under strict memory budgets (~100 MB Jetsam ceiling). Never load whole files into memory.
-   - Always stream sequentially via `FileHandle`: `StreamReader.readHeadLines` for `.jsonl` (bounded by `max_lines`, `max_size_kb`, and `maxLineBytes`) and `StreamReader.readHeadText` for `.md` (bounded by `max_size_kb`, preserving blank lines and backing up to a safe newline boundary), trimming incomplete trailing UTF-8 bytes on cut boundaries.
+   - Always stream sequentially via `FileHandle`: `StreamReader.readHeadLines` for `.jsonl` (bounded by `max_lines`, `max_size_kb`, and `maxLineBytes`), `StreamReader.readHeadText` for `.md` (bounded by `max_size_kb`, preserving blank lines and backing up to a safe newline boundary), and `ArchiveReader.load` for archives (via system `/usr/lib/libarchive.2.dylib` with custom bounded `read`/`seek`/`skip` callbacks capping entry count, scanned compressed bytes, and wall-clock scan duration), trimming incomplete trailing UTF-8 bytes on cut boundaries.
 4. **Pure Swift, zero third-party dependencies, no Xcode IDE required**
    - Must build and test cleanly using only Apple Command Line Tools (`swift`, `swiftc`, `codesign`, `pluginkit`).
 
@@ -33,11 +33,14 @@ space-viewer/
 │   │   ├── StreamReader.swift                     # Bounded FileHandle line/text readers + UTF-8 tail sanitizer
 │   │   ├── JSONLFormatter.swift                   # Single-pass JSON formatter (preserves key order & numbers)
 │   │   ├── MarkdownFormatter.swift                # Foundation AttributedString AST -> semantic HTML + frontmatter & placeholders
-│   │   └── HTMLRenderer.swift                     # Monochrome Apple-style light/dark HTML generator (JSONL & Markdown)
+│   │   ├── ArchiveReader.swift                    # System libarchive.2.dylib bounded reader, GBK fallback, noise filter & tree builder
+│   │   └── HTMLRenderer.swift                     # Monochrome Apple-style light/dark HTML generator (JSONL, Markdown & Archive)
 │   ├── JSONLPreviewExtension/
 │   │   └── PreviewProvider.swift                  # Sandboxed QLPreviewProvider for .jsonl (.appex entry point)
 │   ├── MarkdownPreviewExtension/
 │   │   └── PreviewProvider.swift                  # Sandboxed QLPreviewProvider for .md (.appex entry point)
+│   ├── ArchivePreviewExtension/
+│   │   └── PreviewProvider.swift                  # Sandboxed QLPreviewProvider for .zip/.7z/.tar* (.appex entry point)
 │   └── SpaceViewerApp/
 │       ├── SpaceViewerApp.swift                   # Minimal SwiftUI settings window
 │       └── PluginManager.swift                    # pluginkit / qlmanage orchestration (host app only)
@@ -48,8 +51,11 @@ space-viewer/
 │   ├── JSONLPreview/
 │   │   ├── Info.plist                             # com.apple.quicklook.preview (QLIsDataBasedPreview = true)
 │   │   └── Entitlements.plist                     # App Sandbox + /.config/space-viewer/ read-only exception
-│   └── MarkdownPreview/
-│       ├── Info.plist                             # com.apple.quicklook.preview for net.daringfireball.markdown
+│   ├── MarkdownPreview/
+│   │   ├── Info.plist                             # com.apple.quicklook.preview for net.daringfireball.markdown
+│   │   └── Entitlements.plist                     # App Sandbox + /.config/space-viewer/ read-only exception
+│   └── ArchivePreview/
+│       ├── Info.plist                             # com.apple.quicklook.preview for zip/7z/tar/tar.{gz,bz2,xz}
 │       └── Entitlements.plist                     # App Sandbox + /.config/space-viewer/ read-only exception
 ├── Tests/
 │   └── SpaceViewerTests/main.swift                # Standalone Swift test executable (CommandLineTools-safe)
@@ -81,6 +87,7 @@ swift run SpaceViewerTests
 # Check extension registration and enabled state ('+' = enabled, '-' = disabled)
 pluginkit -m -v -i com.spaceviewer.app.jsonl-preview
 pluginkit -m -v -i com.spaceviewer.app.markdown-preview
+pluginkit -m -v -i com.spaceviewer.app.archive-preview
 
 # Refresh Quick Look daemon & cache
 qlmanage -r && qlmanage -r cache
@@ -91,6 +98,7 @@ qlmanage -r && qlmanage -r cache
 # Preview a file via CLI
 qlmanage -p /path/to/file.jsonl
 qlmanage -p /path/to/README.md
+qlmanage -p /path/to/archive.zip
 ```
 
 ## Critical macOS Implementation Gotchas
@@ -113,6 +121,10 @@ qlmanage -p /path/to/README.md
    - Quick Look Data-based HTML (`QLIsDataBasedPreview = true`) disables JavaScript and restricts sandbox file access to the single `.md` file itself (sibling local images cannot be loaded).
    - `MarkdownFormatter.swift` parses via macOS `Foundation`'s built-in `AttributedString(markdown:options: .init(interpretedSyntax: .full))` and reconstructs a `PresentationIntent` block tree to emit clean HTML without third-party dependencies.
    - Key edge cases handled explicitly: extracting leading YAML frontmatter before parsing (so `---` isn't misread as `<hr>` + Setext `<h2>`), padding omitted empty GFM table cells by `columnIndex`, stripping `\u{FFFC}` from empty-alt images, closing unclosed fenced code blocks when truncated by `max_size_kb`, and degrading sandbox-inaccessible local/remote images into monochrome placeholder cards (`.img-card` / `.img-chip`) while rendering `data:image/...` URIs directly.
-7. **Future format additions**
+7. **Archive preview with system `libarchive.2.dylib`**
+   - `ArchiveReader.swift` dynamically loads `/usr/lib/libarchive.2.dylib` via `dlopen`/`dlsym` (present in the macOS dyld shared cache and sandbox-safe), avoiding any C bridging headers, linker flags, or third-party dependencies.
+   - Uses custom `read`/`seek`/`skip` callbacks so seekable archives (`.zip`, `.7z`, `.tar`) jump over payloads in O(1), while sequential compressed tar streams (`.tar.gz`, `.tar.bz2`, `.tar.xz`) strictly honor `maxEntries`, `maxScanBytes`, and wall-clock scan duration budgets.
+   - Decodes non-UTF-8 legacy Windows filenames via raw `archive_entry_pathname` bytes with `UTF-8 -> GB18030 -> Big5 -> Shift-JIS -> ISO-8859-1` fallback, filters Finder noise (`__MACOSX/`, `.DS_Store`, `._*`), propagates muted gray styling bottom-up to folders whose contents are all encrypted, and routes single-file `.jsonl.gz`/`.bz2`/`.xz` streams straight into `JSONLFormatter`.
+8. **Future format additions**
    - Give each format family its own thin `.appex` inside `SpaceViewer.app/Contents/PlugIns/` so toggling a format off via `pluginkit -e ignore` cleanly restores macOS native preview behavior.
    - Note that Apple's SIP-protected `/System/Library/QuickLook/Office.qlgenerator` takes hard precedence over third-party `.appex` extensions for `public.comma-separated-values-text` (`.csv`) on macOS 15+/27+.
