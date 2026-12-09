@@ -131,6 +131,7 @@ public struct ArchivePreviewData: Sendable, Equatable {
 public enum ArchivePreviewContent: Sendable {
     case archive(ArchivePreviewData)
     case jsonl(JSONLPreviewData)
+    case csv(CSVPreviewData)
 }
 
 public enum ArchiveReadError: LocalizedError, Equatable {
@@ -142,13 +143,13 @@ public enum ArchiveReadError: LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .libraryUnavailable:
-            return "系统 libarchive 不可用"
+            return "System libarchive is unavailable"
         case .cannotOpenFile(let msg):
-            return "无法打开文件：\(msg)"
+            return "Unable to open file: \(msg)"
         case .unrecognizedFormat:
-            return "不是受支持的压缩包格式，或文件已损坏"
+            return "Unsupported archive format or corrupted file"
         case .corruptedArchive(let msg):
-            return msg.isEmpty ? "压缩包解析失败或文件已损坏" : msg
+            return msg.isEmpty ? "Failed to read archive or file is corrupted" : msg
         }
     }
 }
@@ -718,6 +719,7 @@ public enum ArchiveReader {
 
         var rawEntries: [ArchiveRawEntry] = []
         rawEntries.reserveCapacity(min(limits.maxEntries, 256))
+        var fileHeaderIndexByPath: [String: Int] = [:]
 
         var filteredNoiseCount = 0
         var stoppedByEntryLimit = false
@@ -819,6 +821,10 @@ public enum ArchiveReader {
                 lib.entryIsDataEncrypted(entry) != 0 ||
                 lib.entryIsMetadataEncrypted(entry) != 0
 
+            if case .file = kind {
+                fileHeaderIndexByPath[components.joined(separator: "/")] = rawHeaderCount
+            }
+
             rawEntries.append(
                 ArchiveRawEntry(
                     path: path,
@@ -834,6 +840,33 @@ public enum ArchiveReader {
         }
 
         let built = ArchiveTreeBuilder.buildTree(from: rawEntries)
+
+        // Single-effective-file direct preview: when an unencrypted archive (after filtering Finder noise)
+        // contains exactly one .jsonl / .csv / .tsv file (at root or inside single wrapper folder(s)),
+        // stream-extract only its head and render directly instead of forcing an extra tree step.
+        if !stoppedByEntryLimit,
+           !stoppedByScanBudget,
+           built.fileCount == 1,
+           built.encryptedFileCount == 0,
+           let single = findSingleUnwrappedFile(in: built.nodes),
+           let targetKind = inlineTargetKind(for: single.node.name),
+           let targetHeaderIndex = fileHeaderIndexByPath[single.normalizedPath] {
+            if let direct = extractSingleEntryPreview(
+                lib: lib,
+                fd: fd,
+                fileSize: fileSize,
+                targetHeaderIndex: targetHeaderIndex,
+                entryPath: single.normalizedPath,
+                entrySize: single.node.size,
+                targetKind: targetKind,
+                archiveFileName: fileName,
+                config: config,
+                limits: limits
+            ) {
+                return direct
+            }
+        }
+
         return .archive(
             ArchivePreviewData(
                 fileName: fileName,
@@ -854,7 +887,204 @@ public enum ArchiveReader {
         )
     }
 
-    // MARK: - Single-File Compressed Streams (.jsonl.gz / .sql.gz / etc.)
+    // MARK: - Single-File Inline Extraction (.jsonl.zip / .csv.zip / .jsonl.gz / .csv.gz)
+
+    private enum InlineTargetKind {
+        case jsonl
+        case csv(isTSV: Bool)
+    }
+
+    private static func inlineTargetKind(for fileName: String) -> InlineTargetKind? {
+        let lower = fileName.lowercased()
+        if lower.hasSuffix(".jsonl") {
+            return .jsonl
+        }
+        if lower.hasSuffix(".csv") {
+            return .csv(isTSV: false)
+        }
+        if lower.hasSuffix(".tsv") {
+            return .csv(isTSV: true)
+        }
+        return nil
+    }
+
+    private static func findSingleUnwrappedFile(
+        in nodes: [ArchiveTreeNode]
+    ) -> (normalizedPath: String, node: ArchiveTreeNode)? {
+        var current = nodes
+        var parts: [String] = []
+        while current.count == 1, current[0].isDirectory {
+            parts.append(current[0].name)
+            current = current[0].children
+        }
+        guard current.count == 1 else { return nil }
+        let leaf = current[0]
+        guard case .file = leaf.kind, !leaf.isEncrypted else { return nil }
+        parts.append(leaf.name)
+        return (parts.joined(separator: "/"), leaf)
+    }
+
+    private static func extractSingleEntryPreview(
+        lib: LibArchiveLibrary,
+        fd: Int32,
+        fileSize: UInt64,
+        targetHeaderIndex: Int,
+        entryPath: String,
+        entrySize: UInt64?,
+        targetKind: InlineTargetKind,
+        archiveFileName: String,
+        config: EffectivePreviewConfig,
+        limits: ArchiveScanLimits
+    ) -> ArchivePreviewContent? {
+        guard Darwin.lseek(fd, 0, SEEK_SET) == 0 else { return nil }
+        guard let archive = lib.readNew() else { return nil }
+        defer { _ = lib.readFree(archive) }
+
+        _ = lib.supportFormatZip(archive)
+        _ = lib.supportFormat7zip(archive)
+        _ = lib.supportFormatTar(archive)
+        _ = lib.supportFormatEmpty(archive)
+        _ = lib.supportFormatRaw(archive)
+
+        _ = lib.supportFilterGzip(archive)
+        _ = lib.supportFilterBzip2(archive)
+        _ = lib.supportFilterXZ(archive)
+        _ = lib.supportFilterLZMA(archive)
+        _ = lib.supportFilterCompress(archive)
+        _ = lib.setOptions(archive, "zip:!mac-ext")
+
+        let ctx = BoundedReadContext(
+            fd: fd,
+            fileSize: Int64(fileSize),
+            maxScanBytes: limits.maxScanBytes,
+            maxDurationSeconds: limits.maxScanDurationSeconds
+        )
+
+        return withExtendedLifetime(ctx) {
+            _ = lib.setReadCallback(archive, boundedReadCallback)
+            _ = lib.setSeekCallback(archive, boundedSeekCallback)
+            _ = lib.setSkipCallback(archive, boundedSkipCallback)
+            _ = lib.setCallbackData(archive, Unmanaged.passUnretained(ctx).toOpaque())
+
+            let openRC = lib.readOpen1(archive)
+            guard openRC == LibArchiveLibrary.archiveOK || openRC == LibArchiveLibrary.archiveWarn else {
+                return nil
+            }
+            ctx.enforceBudget = true
+
+            var currentHeaderIndex = 0
+            while currentHeaderIndex < targetHeaderIndex {
+                var entryPtr: OpaquePointer?
+                let rc = lib.readNextHeader(archive, &entryPtr)
+                guard rc == LibArchiveLibrary.archiveOK || rc == LibArchiveLibrary.archiveWarn,
+                      entryPtr != nil else {
+                    return nil
+                }
+                currentHeaderIndex += 1
+            }
+
+            let sourceDesc = "From archive: \(entryPath)"
+            let displaySize = entrySize ?? fileSize
+            let sizeLabel = entrySize != nil ? "uncompressed" : "archive"
+
+            return readInlinePreviewFromCurrentEntry(
+                lib: lib,
+                archive: archive,
+                ctx: ctx,
+                targetKind: targetKind,
+                fileName: archiveFileName,
+                streamTotalSize: displaySize,
+                displayTotalSize: displaySize,
+                totalSizeLabel: sizeLabel,
+                sourceDescription: sourceDesc,
+                config: config,
+                fallbackToNilOnReadError: true
+            )
+        }
+    }
+
+    private static func readInlinePreviewFromCurrentEntry(
+        lib: LibArchiveLibrary,
+        archive: OpaquePointer,
+        ctx: BoundedReadContext,
+        targetKind: InlineTargetKind,
+        fileName: String,
+        streamTotalSize: UInt64,
+        displayTotalSize: UInt64,
+        totalSizeLabel: String,
+        sourceDescription: String,
+        config: EffectivePreviewConfig,
+        fallbackToNilOnReadError: Bool
+    ) -> ArchivePreviewContent? {
+        var readBuf = [UInt8](repeating: 0, count: 32_768)
+        var hadReadError = false
+        var decodedAnyBytes = false
+
+        let readChunk: (Int) throws -> Data = { maxCount in
+            guard maxCount > 0 else { return Data() }
+            if ctx.stoppedByBudget { return Data() }
+            let toRead = min(maxCount, readBuf.count)
+            let n = readBuf.withUnsafeMutableBytes { rawBuf in
+                lib.readData(archive, rawBuf.baseAddress, toRead)
+            }
+            if n < 0 {
+                hadReadError = true
+                return Data()
+            }
+            if n == 0 {
+                return Data()
+            }
+            decodedAnyBytes = true
+            return Data(readBuf[0..<n])
+        }
+
+        switch targetKind {
+        case .jsonl:
+            guard let head = try? StreamReader.readHeadLines(
+                totalFileSize: streamTotalSize,
+                maxLines: config.maxLines,
+                maxTotalBytes: config.maxSizeBytes,
+                maxLineBytes: config.maxLineBytes,
+                readChunk: readChunk
+            ) else {
+                return nil
+            }
+            if fallbackToNilOnReadError && (hadReadError || ctx.stoppedByBudget) && !decodedAnyBytes {
+                return nil
+            }
+            let formatted = JSONLFormatter.format(
+                head: head,
+                fileName: fileName,
+                config: config,
+                sourceDescription: sourceDescription,
+                displayTotalSize: displayTotalSize,
+                totalSizeLabel: totalSizeLabel
+            )
+            return .jsonl(formatted)
+
+        case .csv(let isTSV):
+            guard let head = try? StreamReader.readHeadBytes(
+                totalFileSize: streamTotalSize,
+                maxBytes: config.maxSizeBytes,
+                readChunk: readChunk
+            ) else {
+                return nil
+            }
+            if fallbackToNilOnReadError && (hadReadError || ctx.stoppedByBudget) && !decodedAnyBytes {
+                return nil
+            }
+            let parsed = CSVParser.parse(
+                head: head,
+                fileName: fileName,
+                isTSV: isTSV,
+                config: config,
+                sourceDescription: sourceDescription,
+                displayTotalSize: displayTotalSize,
+                totalSizeLabelPrefix: totalSizeLabel
+            )
+            return .csv(parsed)
+        }
+    }
 
     private static func handleSingleCompressedStream(
         lib: LibArchiveLibrary,
@@ -871,7 +1101,7 @@ public enum ArchiveReader {
         let headerName = ArchiveTreeBuilder.normalizePath(headerRawName).components.last
 
         let innerName: String
-        if strippedName.lowercased().hasSuffix(".jsonl") {
+        if inlineTargetKind(for: strippedName) != nil {
             innerName = strippedName
         } else if let headerName, !headerName.isEmpty, headerName != "data" {
             innerName = headerName
@@ -881,27 +1111,21 @@ public enum ArchiveReader {
             innerName = fileName
         }
 
-        if innerName.lowercased().hasSuffix(".jsonl") {
-            var readBuf = [UInt8](repeating: 0, count: 32_768)
-            let head = try StreamReader.readHeadLines(
-                totalFileSize: totalArchiveSize,
-                maxLines: config.maxLines,
-                maxTotalBytes: config.maxSizeBytes,
-                maxLineBytes: config.maxLineBytes
-            ) { maxCount in
-                guard maxCount > 0 else { return Data() }
-                if ctx.stoppedByBudget { return Data() }
-                let toRead = min(maxCount, readBuf.count)
-                let n = readBuf.withUnsafeMutableBytes { rawBuf in
-                    lib.readData(archive, rawBuf.baseAddress, toRead)
-                }
-                if n <= 0 {
-                    return Data()
-                }
-                return Data(readBuf[0..<n])
-            }
-            let formatted = JSONLFormatter.format(head: head, fileName: fileName, config: config)
-            return .jsonl(formatted)
+        if let targetKind = inlineTargetKind(for: innerName),
+           let direct = readInlinePreviewFromCurrentEntry(
+               lib: lib,
+               archive: archive,
+               ctx: ctx,
+               targetKind: targetKind,
+               fileName: fileName,
+               streamTotalSize: totalArchiveSize,
+               displayTotalSize: totalArchiveSize,
+               totalSizeLabel: "compressed",
+               sourceDescription: "From \(filterName) stream",
+               config: config,
+               fallbackToNilOnReadError: false
+           ) {
+            return direct
         }
 
         let singleNode = ArchiveTreeNode(

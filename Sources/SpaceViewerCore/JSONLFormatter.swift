@@ -10,9 +10,11 @@ public struct FormattedJSONLine: Sendable, Equatable {
 
 public struct JSONLPreviewData: Sendable {
     public let fileName: String
+    public let sourceDescription: String?
     public let records: [FormattedJSONLine]
     public let bytesRead: Int
     public let totalFileSize: UInt64
+    public let totalSizeLabel: String
     public let stoppedByLineLimit: Bool
     public let stoppedBySizeLimit: Bool
     public let hasMoreData: Bool
@@ -37,7 +39,10 @@ public enum JSONLFormatter {
     public static func format(
         head: HeadLinesResult,
         fileName: String,
-        config: EffectivePreviewConfig
+        config: EffectivePreviewConfig,
+        sourceDescription: String? = nil,
+        displayTotalSize: UInt64? = nil,
+        totalSizeLabel: String = "total"
     ) -> JSONLPreviewData {
         var records: [FormattedJSONLine] = []
         records.reserveCapacity(head.lines.count)
@@ -78,9 +83,11 @@ public enum JSONLFormatter {
 
         return JSONLPreviewData(
             fileName: fileName,
+            sourceDescription: sourceDescription,
             records: records,
             bytesRead: head.bytesRead,
-            totalFileSize: head.totalFileSize,
+            totalFileSize: displayTotalSize ?? head.totalFileSize,
+            totalSizeLabel: totalSizeLabel,
             stoppedByLineLimit: head.stoppedByLineLimit,
             stoppedBySizeLimit: head.stoppedBySizeLimit,
             hasMoreData: head.hasMoreData,

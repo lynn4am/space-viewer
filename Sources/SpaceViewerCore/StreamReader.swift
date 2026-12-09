@@ -5,6 +5,18 @@ public struct HeadLine: Sendable, Equatable {
     public let data: Data
     public let truncatedByLineLimit: Bool
     public let truncatedBySizeLimit: Bool
+
+    public init(
+        lineNumber: Int,
+        data: Data,
+        truncatedByLineLimit: Bool,
+        truncatedBySizeLimit: Bool
+    ) {
+        self.lineNumber = lineNumber
+        self.data = data
+        self.truncatedByLineLimit = truncatedByLineLimit
+        self.truncatedBySizeLimit = truncatedBySizeLimit
+    }
 }
 
 public struct HeadLinesResult: Sendable {
@@ -14,6 +26,22 @@ public struct HeadLinesResult: Sendable {
     public let stoppedByLineLimit: Bool
     public let stoppedBySizeLimit: Bool
     public let hasMoreData: Bool
+
+    public init(
+        lines: [HeadLine],
+        totalFileSize: UInt64,
+        bytesRead: Int,
+        stoppedByLineLimit: Bool,
+        stoppedBySizeLimit: Bool,
+        hasMoreData: Bool
+    ) {
+        self.lines = lines
+        self.totalFileSize = totalFileSize
+        self.bytesRead = bytesRead
+        self.stoppedByLineLimit = stoppedByLineLimit
+        self.stoppedBySizeLimit = stoppedBySizeLimit
+        self.hasMoreData = hasMoreData
+    }
 }
 
 public struct HeadTextResult: Sendable, Equatable {
@@ -22,6 +50,25 @@ public struct HeadTextResult: Sendable, Equatable {
     public let bytesRead: Int
     public let stoppedBySizeLimit: Bool
     public let hasMoreData: Bool
+}
+
+public struct HeadBytesResult: Sendable, Equatable {
+    public let data: Data
+    public let totalFileSize: UInt64
+    public let bytesRead: Int
+    public let truncatedBySizeLimit: Bool
+
+    public init(
+        data: Data,
+        totalFileSize: UInt64,
+        bytesRead: Int,
+        truncatedBySizeLimit: Bool
+    ) {
+        self.data = data
+        self.totalFileSize = totalFileSize
+        self.bytesRead = bytesRead
+        self.truncatedBySizeLimit = truncatedBySizeLimit
+    }
 }
 
 public enum StreamReader {
@@ -254,6 +301,54 @@ public enum StreamReader {
             bytesRead: bytesRead,
             stoppedBySizeLimit: stoppedBySizeLimit,
             hasMoreData: hasMoreData
+        )
+    }
+
+    /// Reads at most `maxBytes` from an arbitrary byte source (e.g. a compressed archive stream).
+    public static func readHeadBytes(
+        totalFileSize: UInt64,
+        maxBytes: Int,
+        readChunk: (_ maxCount: Int) throws -> Data
+    ) throws -> HeadBytesResult {
+        let limit = max(1, maxBytes)
+        var buffer = Data()
+        buffer.reserveCapacity(min(limit, 65_536))
+
+        let chunkSize = 32_768
+        var reachedEOF = false
+
+        while buffer.count < limit {
+            let remaining = limit - buffer.count
+            let chunk = try readChunk(min(chunkSize, remaining))
+            if chunk.isEmpty {
+                reachedEOF = true
+                break
+            }
+            if buffer.count + chunk.count > limit {
+                let take = limit - buffer.count
+                buffer.append(chunk.prefix(take))
+                return HeadBytesResult(
+                    data: buffer,
+                    totalFileSize: max(totalFileSize, UInt64(buffer.count)),
+                    bytesRead: buffer.count,
+                    truncatedBySizeLimit: true
+                )
+            }
+            buffer.append(chunk)
+        }
+
+        var truncated = false
+        if !reachedEOF {
+            if let probe = try? readChunk(1), !probe.isEmpty {
+                truncated = true
+            }
+        }
+
+        return HeadBytesResult(
+            data: buffer,
+            totalFileSize: max(totalFileSize, UInt64(buffer.count)),
+            bytesRead: buffer.count,
+            truncatedBySizeLimit: truncated
         )
     }
 
