@@ -8,11 +8,11 @@ Select any `.jsonl`, `.md`, or supported archive in Finder and press **Space** t
 
 ## Features
 
-* **Bounded head-only streaming**: Reads only the beginning of a file, capped by `max_size_kb` (plus `max_lines` and a built-in per-line safety limit for `.jsonl`), so huge files open instantaneously without triggering Quick Look memory limits.
+* **Bounded head-only streaming**: Reads only the beginning of a file, capped by `max_size_kb` (plus `max_lines` for `.jsonl` and compressed `.csv`/`.tsv`, and a built-in per-line safety limit for `.jsonl`), so huge files open instantaneously without triggering Quick Look memory limits.
 * **Clean `.jsonl` formatting**: Pretty-printed with 4-space indentation, original key order preserved, Unicode escapes (`\uXXXX` including CJK and emoji) decoded naturally, and `/` left unescaped. Malformed or truncated lines degrade gracefully with subtle footnotes.
 * **Editorial Markdown rendering**: Pure-Swift CommonMark + GFM rendering powered by macOS `Foundation` (`AttributedString` AST → semantic HTML) with YAML frontmatter cards, aligned GFM tables, monochrome task lists, GitHub/Obsidian callouts, quiet fenced code language labels, and graceful monochrome placeholder cards for sandboxed local/remote images (while inline `data:image/...` URIs render directly).
-* **Minimalist archive tree preview**: Powered by macOS's built-in `libarchive.2.dylib` with zero third-party dependencies. Supports `.zip`, `.7z`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2`, and `.tar.xz`/`.txz` via a clean monochrome `<details>` static HTML directory tree with hairline guides, automatic Windows Chinese (GB18030) filename fallback, Finder noise filtering (`__MACOSX/`, `.DS_Store`, `._*`), muted gray rendering for encrypted items, bounded compressed-stream scanning, and seamless head-only JSONL preview for `.jsonl.gz` / `.jsonl.bz2` / `.jsonl.xz`.
-* **Apple-native minimalism**: Monochrome Apple system text colors that adapt automatically to Light and Dark Mode—no colored badges, no IDE rainbow clutter, and responsive reading margins for both Spacebar popovers and Finder's Preview pane.
+* **Minimalist archive tree & direct `.jsonl`/`.csv` archive preview**: Powered by macOS's built-in `libarchive.2.dylib` with zero third-party dependencies. Supports `.zip`, `.7z`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2`, and `.tar.xz`/`.txz` via a clean monochrome `<details>` static HTML directory tree with hairline guides, automatic Windows Chinese (GB18030) filename fallback, Finder noise filtering (`__MACOSX/`, `.DS_Store`, `._*`), muted gray rendering for encrypted items, and bounded compressed-stream scanning. When an unencrypted archive (after filtering Finder noise) contains a single `.jsonl`, `.csv`, or `.tsv` file (e.g. `data.jsonl.zip`, `report.csv.zip`, or single-file `.jsonl.gz` / `.csv.gz` streams), SpaceViewer stream-extracts only its head and renders the formatted JSONL or monochrome CSV table directly.
+* **Apple-native minimalism & dynamic window sizing**: Monochrome Apple system typography (`#111111` light / `#f5f5f7` dark, antialiased) that adapts automatically to Light and Dark Mode—no top toolbar, no colored badges, no IDE rainbow clutter, understated English footnotes only when truncated or falling back, and content-hugging Quick Look window dimensions that minimize wasted horizontal space while opening tall for long files.
 * **Preserves existing file associations**: Never hijacks `.jsonl`, `.md`, or archive default open-with apps or file icons—your existing editor and archiver bindings stay intact.
 * **Independent per-format toggles**: Open `/Applications/SpaceViewer.app` to toggle `.jsonl`, `.md`, and archive previews independently and adjust `max_lines` and `max_size_kb`. Disabling a format cleanly restores macOS's native Quick Look behavior.
 * **Pure Swift, zero Xcode IDE required**: No third-party dependencies. Builds, ad-hoc signs, and installs cleanly using only Apple Command Line Tools.
@@ -46,8 +46,8 @@ Settings are stored in `~/.config/space-viewer/config.json` (synced live with th
 }
 ```
 
-* `max_lines`: Maximum number of `.jsonl` records to preview (default `100`, range `1–10000`).
-* `max_size_kb`: Maximum bytes to read from the head of a `.jsonl` or `.md` file in KB (default `512`, range `4–16384`). Hand-edited configs also accept `"max_size": "256KB"`, `"1MB"`, or an integer byte count.
+* `max_lines`: Maximum number of `.jsonl` records or compressed `.csv`/`.tsv` rows to preview (default `100`, range `1–10000`).
+* `max_size_kb`: Maximum bytes to read from the head of a `.jsonl`, `.md`, or compressed `.jsonl`/`.csv`/`.tsv` preview in KB (default `512`, range `4–16384`). Hand-edited configs also accept `"max_size": "256KB"`, `"1MB"`, or an integer byte count.
 
 ## Project Structure
 
@@ -55,7 +55,7 @@ Settings are stored in `~/.config/space-viewer/config.json` (synced live with th
 space-viewer/
 ├── Package.swift                                  # SwiftPM targets (SpaceViewerCore, SpaceViewerApp, SpaceViewerTests)
 ├── Sources/
-│   ├── SpaceViewerCore/                           # Shared extension-safe core (config, streaming reader, JSONL / Markdown / Archive formatters, HTML renderer)
+│   ├── SpaceViewerCore/                           # Shared extension-safe core (config, streaming reader, JSONL / CSV / Markdown / Archive formatters, dynamic size estimator, HTML renderer)
 │   ├── JSONLPreviewExtension/                     # Sandboxed QLPreviewProvider for .jsonl (.appex)
 │   ├── MarkdownPreviewExtension/                  # Sandboxed QLPreviewProvider for .md (.appex)
 │   ├── ArchivePreviewExtension/                   # Sandboxed QLPreviewProvider for .zip/.7z/.tar* (.appex)

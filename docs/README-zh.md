@@ -8,11 +8,11 @@
 
 ## 核心特性
 
-* **流式头部读取**：仅按字节流读取文件开头，受 `max_size_kb` 上限保护（`.jsonl` 同时受 `max_lines` 与单行字节上限保护），几百 MB / GB 级大文件也能秒开且不触发 Quick Look 内存上限。
+* **流式头部读取**：仅按字节流读取文件开头，受 `max_size_kb` 上限保护（`.jsonl` 与压缩包内 `.csv`/`.tsv` 同时受 `max_lines` 保护，`.jsonl` 另有内置单行字节上限），几百 MB / GB 级大文件也能秒开且不触发 Quick Look 内存上限。
 * **清晰的 `.jsonl` 格式化**：逐条 4 空格缩进、完整保留原始字段顺序、中文及 Emoji 原样展示（自动解码 `\uXXXX`、不转义 `/`）；遇到坏行或截断时以极简灰字提示。
 * **阅读器级 Markdown 排版**：纯 Swift 零依赖，基于 macOS `Foundation` 原生解析转译为语义化 HTML，完整支持 YAML Frontmatter 元信息卡、GFM 表格对齐、单色任务复选框、GitHub/Obsidian 风格单色提示块（Callout）与代码块静默语言标签；受沙盒限制无法加载的本地/远程图片会自动降级为精致的单色占位卡片或行内胶囊（`data:image/...` 内联图片则直接渲染），杜绝破图框。
-* **极简静态 HTML 压缩包目录树**：直接复用系统自带 `libarchive.2.dylib`（零第三方依赖），支持 `.zip`、`.7z`、`.tar` 及 `.tar.gz`/`.tgz`、`.tar.bz2`/`.tbz2`、`.tar.xz`/`.txz`。通过原生 `<details>` 折叠树与极淡竖向引导线展示结构；自动修复 Windows 中文（GB18030）文件名乱码；默认过滤 `__MACOSX/`、`.DS_Store`、`._*` 系统噪音；加密条目整行置灰（加密目录头展示居中提示）；对顺序压缩流设置条目数、扫描字节数与耗时硬上限；遇到单文件 `.jsonl.gz`/`.bz2`/`.xz` 自动流式解压头部复用 JSONL 预览。
-* **Apple 原生纯净风格**：统一单色文字体系与自动深/浅色模式适配，无多余工具栏与花哨高亮，兼顾空格大窗与 Finder 右侧窄栏预览。
+* **极简压缩包目录树 + 单文件 `.jsonl`/`.csv` 直通预览**：直接复用系统自带 `libarchive.2.dylib`（零第三方依赖），支持 `.zip`、`.7z`、`.tar` 及 `.tar.gz`/`.tgz`、`.tar.bz2`/`.tbz2`、`.tar.xz`/`.txz`。多文件包通过原生 `<details>` 折叠树与极淡竖向引导线展示结构；自动修复 Windows 中文（GB18030）文件名乱码；默认过滤 `__MACOSX/`、`.DS_Store`、`._*` 系统噪音；加密条目整行置灰（加密目录头展示居中提示）；对顺序压缩流设置条目数、扫描字节数与耗时硬上限。当未加密压缩包（过滤系统噪音后）仅包含单个 `.jsonl` / `.csv` / `.tsv` 文件（如 `data.jsonl.zip`、`report.csv.zip`，包括单层包装目录，以及 `.jsonl.gz` / `.csv.gz` 等单文件压缩流）时，会直接流式解压头部并渲染格式化 JSONL 或极简单色表格。
+* **Apple 原生纯净风格与贴合内容动态窗口**：统一高对比轻盈抗锯齿单色排版（浅色 `#111111` / 深色 `#f5f5f7`）与自动深/浅色适配，无多余工具栏与花哨高亮；仅在截断或回退时展示极简英文尾部提示，并按内容自动估算预览窗口宽高（减少右侧空白、长内容自动拉高纵向视野）。
 * **不更改原有打开方式**：不抢占文件关联，安装时自动保留系统里原有的 `.jsonl`、`.md` 与压缩包默认打开应用及图标。
 * **按格式独立开关**：打开 `/Applications/SpaceViewer.app` 可分别开关 `.jsonl`、`.md` 与压缩包预览托管并调整读取上限，关闭某格式后即刻恢复系统原生预览行为。
 * **零 Xcode IDE 依赖**：纯原生 Swift 实现、无第三方依赖，只需 macOS Command Line Tools 即可一键编译安装。
@@ -46,8 +46,8 @@ chmod +x scripts/*.sh
 }
 ```
 
-* `max_lines`：`.jsonl` 最多预览的记录条数（默认 `100`，范围 `1 ~ 10000`）。
-* `max_size_kb`：`.jsonl` 与 `.md` 最多从文件头读取的字节大小，单位 KB（默认 `512`，范围 `4 ~ 16384`）。手动编辑配置时也兼容 `"max_size": "256KB"` / `"1MB"` 或字节整数写法。
+* `max_lines`：`.jsonl` 记录条数或压缩包内 `.csv`/`.tsv` 数据行数的最大预览上限（默认 `100`，范围 `1 ~ 10000`）。
+* `max_size_kb`：`.jsonl`、`.md` 以及压缩包内直通预览的 `.jsonl`/`.csv`/`.tsv` 从头部读取的最大字节上限，单位 KB（默认 `512`，范围 `4 ~ 16384`）。手动编辑配置时也兼容 `"max_size": "256KB"` / `"1MB"` 或字节整数写法。
 
 ## 项目结构
 
@@ -55,7 +55,7 @@ chmod +x scripts/*.sh
 space-viewer/
 ├── Package.swift                                  # SwiftPM 工程定义
 ├── Sources/
-│   ├── SpaceViewerCore/                           # 共享核心库（配置、流式读取、JSONL / Markdown / 压缩包解析、HTML 渲染）
+│   ├── SpaceViewerCore/                           # 共享核心库（配置、流式读取、JSONL / CSV / Markdown / 压缩包解析、动态尺寸估算、HTML 渲染）
 │   ├── JSONLPreviewExtension/                     # 沙盒化的 .jsonl Quick Look Preview Extension (.appex)
 │   ├── MarkdownPreviewExtension/                  # 沙盒化的 .md Quick Look Preview Extension (.appex)
 │   ├── ArchivePreviewExtension/                   # 沙盒化的压缩包 Quick Look Preview Extension (.appex)

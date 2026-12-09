@@ -9,9 +9,9 @@ SpaceViewer is a lightweight, native macOS Quick Look Preview Extension suite fo
 Keep these core product invariants intact when making changes:
 
 1. **Apple-native minimalism**
-   - Preview output uses monochrome Apple system text colors (`#1d1d1f` light / `#f5f5f7` dark) on clean system backgrounds—no top summary toolbar, no colored badges, and no multi-color IDE syntax highlighting.
-   - Only show subtle secondary-gray footnotes when a file is actually truncated or falls back from malformed input.
-   - Keep the SwiftUI host settings window compact and uncluttered: expose only the per-format preview toggles (`.jsonl`, `.md`, archive), `max_lines`, `max_size_kb`, and reset-to-defaults. Keep internal safety defaults (4-space indentation, `128 KB` single-line cap, `13 px` JSONL font, `1000` archive entry cap, `16 MB` / `0.8 s` compressed archive scan budget) out of the UI unless explicitly requested.
+   - Preview output uses monochrome Apple system text colors (`#111111` light / `#f5f5f7` dark with `-webkit-font-smoothing: antialiased`) on clean system backgrounds—no top summary toolbar, no colored badges, and no multi-color IDE syntax highlighting—with dynamic content-hugging `QLPreviewReply.contentSize` (`PreviewSizeEstimator`).
+   - Only show subtle secondary-gray English footnotes/notices when a file is actually truncated, originates from an archive/stream, or falls back from malformed input.
+   - Keep the SwiftUI host settings window compact and uncluttered: expose only the per-format preview toggles (`.jsonl`, `.md`, archive), `max_lines`, `max_size_kb`, and reset-to-defaults. Keep internal safety defaults (4-space indentation, `128 KB` single-line cap, `13 px` base font sizing yielding `12 px` JSONL / `11 px` CSV, `50` CSV max columns / `200`-char cell truncation, `1000` archive entry cap, `16 MB` / `0.8 s` compressed archive scan budget) out of the UI unless explicitly requested.
 2. **Never hijack default file associations**
    - `Resources/App/Info.plist` must **not** declare `CFBundleDocumentTypes` claiming Editor/Viewer roles for `.jsonl` or `.md`.
    - Preserve any pre-existing user default open-with app for `.jsonl` (e.g. Sublime Text) across dynamic → declared UTI registration (handled in `scripts/install.sh`).
@@ -32,9 +32,11 @@ space-viewer/
 │   │   ├── Config.swift                           # ~/.config/space-viewer/config.json model & real-home loader
 │   │   ├── StreamReader.swift                     # Bounded FileHandle line/text readers + UTF-8 tail sanitizer
 │   │   ├── JSONLFormatter.swift                   # Single-pass JSON formatter (preserves key order & numbers)
+│   │   ├── CSVParser.swift                        # Bounded RFC 4180 CSV/TSV parser with UTF-8 BOM / GB18030 fallback (for compressed archives)
 │   │   ├── MarkdownFormatter.swift                # Foundation AttributedString AST -> semantic HTML + frontmatter & placeholders
-│   │   ├── ArchiveReader.swift                    # System libarchive.2.dylib bounded reader, GBK fallback, noise filter & tree builder
-│   │   └── HTMLRenderer.swift                     # Monochrome Apple-style light/dark HTML generator (JSONL, Markdown & Archive)
+│   │   ├── ArchiveReader.swift                    # System libarchive.2.dylib bounded reader, GBK fallback, noise filter, tree builder & single-file JSONL/CSV direct preview
+│   │   ├── PreviewSizeEstimator.swift             # Shared dynamic content-hugging window size estimator (JSONL, Markdown, Archive & CSV)
+│   │   └── HTMLRenderer.swift                     # Monochrome Apple-style light/dark HTML generator (JSONL, Markdown, Archive & Archive CSV)
 │   ├── JSONLPreviewExtension/
 │   │   └── PreviewProvider.swift                  # Sandboxed QLPreviewProvider for .jsonl (.appex entry point)
 │   ├── MarkdownPreviewExtension/
@@ -60,7 +62,7 @@ space-viewer/
 ├── Tests/
 │   └── SpaceViewerTests/main.swift                # Standalone Swift test executable (CommandLineTools-safe)
 └── scripts/
-    ├── build.sh                                   # Builds SpaceViewer.app + both .appex bundles + inside-out ad-hoc signs
+    ├── build.sh                                   # Builds SpaceViewer.app + all three .appex bundles + inside-out ad-hoc signs
     ├── install.sh                                 # Installs to /Applications, registers pluginkit, preserves .jsonl handler
     └── uninstall.sh                               # Unregisters extensions and removes /Applications/SpaceViewer.app
 ```
@@ -104,7 +106,7 @@ qlmanage -p /path/to/archive.zip
 ## Critical macOS Implementation Gotchas
 
 1. **Extension-safe separation (`SpaceViewerCore` vs `SpaceViewerApp`)**
-   - Both `JSONLPreview.appex` and `MarkdownPreview.appex` are compiled with `-application-extension -Xlinker -e -Xlinker _NSExtensionMain`.
+   - All three extensions (`JSONLPreview.appex`, `MarkdownPreview.appex`, and `ArchivePreview.appex`) are compiled with `-application-extension -Xlinker -e -Xlinker _NSExtensionMain`.
    - Keep `Process` (`pluginkit`/`qlmanage`) and `NSApplication` UI code strictly inside `Sources/SpaceViewerApp/`. Do not import `AppKit` or use `Process` inside `Sources/SpaceViewerCore/`.
 2. **Reading `~/.config/space-viewer/config.json` inside App Sandbox**
    - Inside a sandboxed `.appex`, `NSHomeDirectory()` points to `~/Library/Containers/<bundle-id>/Data`, not `/Users/<user>`.
@@ -113,7 +115,7 @@ qlmanage -p /path/to/archive.zip
    - Before SpaceViewer is installed, `.jsonl` typically has a dynamic UTI (`dyn.*`) and any user-chosen editor (e.g. Sublime Text) is stored as an extension-level `handlerpref`.
    - Once `com.spaceviewer.jsonl` is declared, Launch Services stops consulting the extension-only `handlerpref` and looks up `com.spaceviewer.jsonl` instead. `scripts/install.sh` reads the prior `handlerpref` from `lsregister -dump` and mirrors it onto `com.spaceviewer.jsonl` via `NSWorkspace.shared.setDefaultApplication`.
 4. **Ad-hoc code signing order**
-   - Always sign nested bundles **inside-out**: sign `JSONLPreview.appex` and `MarkdownPreview.appex` (each with its `Entitlements.plist`) first, then sign the outer `SpaceViewer.app`, then verify with `codesign -vv --deep --strict`.
+   - Always sign nested bundles **inside-out**: sign `JSONLPreview.appex`, `MarkdownPreview.appex`, and `ArchivePreview.appex` (each with its `Entitlements.plist`) first, then sign the outer `SpaceViewer.app`, then verify with `codesign -vv --deep --strict`.
    - Unregister old extensions (`pluginkit -r`) before overwriting `/Applications/SpaceViewer.app` so `pkd` does not retain stale UUIDs.
 5. **Custom JSON formatter vs `JSONSerialization`**
    - `JSONLFormatter.swift` intentionally implements a single-pass recursive-descent formatter rather than using `JSONSerialization`, because `NSDictionary` scrambles key order, `JSONSerialization` can alter large 64-bit integers/floats, and we want `/` unescaped plus readable Chinese/emoji decoded from `\uXXXX` (including UTF-16 surrogate pairs).
@@ -124,7 +126,7 @@ qlmanage -p /path/to/archive.zip
 7. **Archive preview with system `libarchive.2.dylib`**
    - `ArchiveReader.swift` dynamically loads `/usr/lib/libarchive.2.dylib` via `dlopen`/`dlsym` (present in the macOS dyld shared cache and sandbox-safe), avoiding any C bridging headers, linker flags, or third-party dependencies.
    - Uses custom `read`/`seek`/`skip` callbacks so seekable archives (`.zip`, `.7z`, `.tar`) jump over payloads in O(1), while sequential compressed tar streams (`.tar.gz`, `.tar.bz2`, `.tar.xz`) strictly honor `maxEntries`, `maxScanBytes`, and wall-clock scan duration budgets.
-   - Decodes non-UTF-8 legacy Windows filenames via raw `archive_entry_pathname` bytes with `UTF-8 -> GB18030 -> Big5 -> Shift-JIS -> ISO-8859-1` fallback, filters Finder noise (`__MACOSX/`, `.DS_Store`, `._*`), propagates muted gray styling bottom-up to folders whose contents are all encrypted, and routes single-file `.jsonl.gz`/`.bz2`/`.xz` streams straight into `JSONLFormatter`.
+   - Decodes non-UTF-8 legacy Windows filenames via raw `archive_entry_pathname` bytes with `UTF-8 -> GB18030 -> Big5 -> Shift-JIS -> ISO-8859-1` fallback, filters Finder noise (`__MACOSX/`, `.DS_Store`, `._*`), propagates muted gray styling bottom-up to folders whose contents are all encrypted, and routes both single-file compressed streams (`.jsonl.{gz,bz2,xz}`, `.csv.{gz,bz2,xz}`, `.tsv.{gz,bz2,xz}`) and single-effective-file unencrypted archives (e.g. `data.jsonl.zip`, `report.csv.zip`, including single wrapper folders) straight into bounded `JSONLFormatter` / `CSVParser` previews (falling back to the tree view if extraction fails or multiple files exist).
 8. **Future format additions**
    - Give each format family its own thin `.appex` inside `SpaceViewer.app/Contents/PlugIns/` so toggling a format off via `pluginkit -e ignore` cleanly restores macOS native preview behavior.
    - Note that Apple's SIP-protected `/System/Library/QuickLook/Office.qlgenerator` takes hard precedence over third-party `.appex` extensions for `public.comma-separated-values-text` (`.csv`) on macOS 15+/27+.
