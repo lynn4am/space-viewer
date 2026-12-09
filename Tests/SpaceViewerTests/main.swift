@@ -141,12 +141,180 @@ func testJSONLSingleLineByteCapTrimsUTF8Cleanly() throws {
     try assertTrue(parsed.records[1].isValidJSON, "second line should still parse cleanly")
 }
 
+func testMarkdownHeadTextTruncationAndBOM() throws {
+    let tempDir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let fileURL = tempDir.appendingPathComponent("long.md")
+    var bytes = Data([0xEF, 0xBB, 0xBF]) // UTF-8 BOM
+    let paragraph = "# 中文标题\n\n这是一段用于测试截断边界的 Markdown 正文内容。\n\n"
+    for _ in 0..<40 {
+        bytes.append(Data(paragraph.utf8))
+    }
+    try bytes.write(to: fileURL)
+
+    let head = try StreamReader.readHeadText(url: fileURL, maxTotalBytes: 256)
+    try assertTrue(head.stoppedBySizeLimit, "should stop by maxTotalBytes")
+    try assertTrue(head.hasMoreData, "should report hasMoreData")
+    try assertTrue(head.text.hasPrefix("# 中文标题"), "should strip UTF-8 BOM cleanly")
+    try assertTrue(!head.text.contains("\u{FFFD}"), "should trim incomplete UTF-8 sequences cleanly")
+}
+
+func testMarkdownFrontmatterAndNonFrontmatterRule() throws {
+    let withFM = """
+    ---
+    title: "SpaceViewer 架构"
+    author: Lynn
+    tags: [swift, macos, quicklook]
+    topics:
+      - preview
+      - markdown
+    ---
+
+    # 正文标题
+    """
+    let (entries, remainder) = MarkdownFormatter.extractFrontmatter(from: withFM)
+    try assertEqual(entries.count, 4, "should parse 4 frontmatter entries")
+    try assertEqual(entries[0], MarkdownFrontmatterEntry(key: "title", value: "SpaceViewer 架构"))
+    try assertEqual(entries[1], MarkdownFrontmatterEntry(key: "author", value: "Lynn"))
+    try assertEqual(entries[2], MarkdownFrontmatterEntry(key: "tags", value: "", tags: ["swift", "macos", "quicklook"]))
+    try assertEqual(entries[3], MarkdownFrontmatterEntry(key: "topics", value: "", tags: ["preview", "markdown"]))
+    try assertTrue(remainder.contains("# 正文标题"), "should preserve body after frontmatter")
+
+    let plainRule = """
+    ---
+
+    Just a horizontal rule followed by prose.
+    ---
+    """
+    let (emptyEntries, untouched) = MarkdownFormatter.extractFrontmatter(from: plainRule)
+    try assertEqual(emptyEntries.count, 0, "should not mistake plain thematic break for frontmatter")
+    try assertEqual(untouched, plainRule)
+}
+
+func testMarkdownGFMTablesTasksCalloutsAndCodeBlocks() throws {
+    let md = """
+    ---
+    title: 测试文档
+    tags: [doc, gfm]
+    ---
+
+    # 主标题
+
+    | 左对齐 | 居中 | 右对齐 |
+    | :--- | :---: | ---: |
+    | 第一列 | | 第三列 |
+    | **加粗** | `行内代码` | ~~删除~~ |
+
+    - [x] 已完成任务
+    - [ ] 待办任务
+
+    3. 第三步
+    4. 第四步
+
+    > [!NOTE]
+    > 这是一条 **重要提示**。
+
+    > [!WARNING] 注意事项
+    > 请勿跳过验证。
+
+    ```swift
+    let ok = 1 < 2 && true
+    ```
+    """
+
+    let effective = SpaceViewerConfig.default.effective()
+    let parsed = MarkdownFormatter.render(markdown: md, fileName: "demo.md")
+    let html = HTMLRenderer.renderMarkdown(parsed, config: effective)
+
+    try assertTrue(html.contains("<section class=\"frontmatter\""), "should render frontmatter section")
+    try assertTrue(html.contains("<span class=\"fm-tag\">gfm</span>"), "should render frontmatter tags")
+    try assertTrue(html.contains("<h1>主标题</h1>"), "should render h1")
+    try assertTrue(html.contains("style=\"text-align:center\""), "should preserve center table alignment")
+    try assertTrue(html.contains("style=\"text-align:right\""), "should preserve right table alignment")
+    try assertTrue(html.contains("<td>第一列</td><td style=\"text-align:center\"></td><td style=\"text-align:right\">第三列</td>"), "should pad empty middle table cell without shifting columns")
+    try assertTrue(html.contains("<ul class=\"task-list\">"), "should render task list")
+    try assertTrue(html.contains("<li class=\"task-item is-checked\">"), "should mark completed task item")
+    try assertTrue(html.contains("<ol start=\"3\">"), "should preserve ordered list start ordinal")
+    try assertTrue(html.contains("<aside class=\"callout callout-note\">"), "should render NOTE callout")
+    try assertTrue(html.contains("<aside class=\"callout callout-warning\">"), "should render WARNING callout")
+    try assertTrue(html.contains("<span>注意事项</span>"), "should support custom callout title")
+    try assertTrue(html.contains("<div class=\"code-lang\">swift</div>"), "should render code block language label")
+    try assertTrue(html.contains("let ok = 1 &lt; 2 &amp;&amp; true"), "should escape code block contents")
+}
+
+func testMarkdownImagesPlaceholdersAndDataURI() throws {
+    let md = """
+    ![系统架构图](./docs/%E6%9E%B6%E6%9E%84.png)
+
+    ![](./untitled.png)
+
+    文中嵌入 ![图标](./assets/icon.png) 继续阅读。
+
+    ![远端预览](https://example.com/media/banner.png)
+
+    ![内联矢量](data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=)
+
+    <p align="center"><img src="./logo.png" alt="项目徽标"></p>
+    """
+
+    let parsed = MarkdownFormatter.render(markdown: md, fileName: "images.md")
+    let html = HTMLRenderer.renderMarkdown(parsed, config: SpaceViewerConfig.default.effective())
+
+    try assertTrue(html.contains("<figure class=\"img-card\">"), "should render standalone image placeholder card")
+    try assertTrue(html.contains("<div class=\"img-card-title\">系统架构图</div>"), "should display image alt as card title")
+    try assertTrue(html.contains("./docs/架构.png"), "should percent-decode local path for display")
+    try assertTrue(html.contains("<span class=\"img-card-kind\">本地图片</span>"), "should tag local image")
+    try assertTrue(html.contains("<div class=\"img-card-title\">untitled.png</div>"), "should fall back to filename when alt is empty")
+    try assertTrue(!html.contains("\u{FFFC}"), "should strip object replacement character from empty-alt image")
+    try assertTrue(html.contains("<span class=\"img-chip\""), "should render inline image as compact chip")
+    try assertTrue(html.contains("<span class=\"img-card-kind\">网络图片</span>"), "should tag remote image")
+    try assertTrue(html.contains("<img src=\"data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=\" alt=\"内联矢量\">"), "should render inline data URI image directly")
+    try assertTrue(html.contains("<div class=\"img-card-title\">项目徽标</div>"), "should convert raw HTML <img> into placeholder card")
+}
+
+func testMarkdownHTMLSanitizationAndTruncatedFenceHealing() throws {
+    let md = """
+    <!-- invisible comment -->
+    按下 <kbd>Space</kbd> 键<br>查看预览，[安全链接](https://apple.com) 与 [危险链接](javascript:alert(1))，以及 <script>alert(1)</script>。
+
+    ```python
+    def hello():
+        return "unclosed fence due to truncation"
+    """
+
+    let config = SpaceViewerConfig(maxLines: 100, maxSizeKB: 64).effective()
+    let parsed = MarkdownFormatter.render(
+        markdown: md,
+        fileName: "truncated.md",
+        totalFileSize: 256 * 1024,
+        bytesRead: 64 * 1024,
+        stoppedBySizeLimit: true,
+        hasMoreData: true
+    )
+    let html = HTMLRenderer.renderMarkdown(parsed, config: config)
+
+    try assertTrue(!html.contains("invisible comment"), "should strip HTML comments")
+    try assertTrue(html.contains("<kbd>Space</kbd>"), "should allow safe bare <kbd> tag")
+    try assertTrue(html.contains("<br>"), "should allow <br> tag")
+    try assertTrue(html.contains("<a href=\"https://apple.com\">安全链接</a>"), "should keep safe https links")
+    try assertTrue(!html.contains("javascript:alert"), "should strip unsafe javascript: href")
+    try assertTrue(html.contains("&lt;script&gt;"), "should escape unsafe <script> tags")
+    try assertTrue(html.contains("<div class=\"code-lang\">python</div>"), "should heal truncated unclosed code fence")
+    try assertTrue(html.contains("已预览文件前 64 KB"), "should show subtle truncation footnote")
+}
+
 let cases: [(String, () throws -> Void)] = [
     ("testConfigPartialAndFlexibleMaxSizeDecoding", testConfigPartialAndFlexibleMaxSizeDecoding),
     ("testConfigRoundTripSaveLoad", testConfigRoundTripSaveLoad),
     ("testJSONLPreservesKeyOrderUnescapesUnicodeAndKeepsSlashes", testJSONLPreservesKeyOrderUnescapesUnicodeAndKeepsSlashes),
     ("testJSONLMaxLinesAndMonochromeHTMLRendering", testJSONLMaxLinesAndMonochromeHTMLRendering),
-    ("testJSONLSingleLineByteCapTrimsUTF8Cleanly", testJSONLSingleLineByteCapTrimsUTF8Cleanly)
+    ("testJSONLSingleLineByteCapTrimsUTF8Cleanly", testJSONLSingleLineByteCapTrimsUTF8Cleanly),
+    ("testMarkdownHeadTextTruncationAndBOM", testMarkdownHeadTextTruncationAndBOM),
+    ("testMarkdownFrontmatterAndNonFrontmatterRule", testMarkdownFrontmatterAndNonFrontmatterRule),
+    ("testMarkdownGFMTablesTasksCalloutsAndCodeBlocks", testMarkdownGFMTablesTasksCalloutsAndCodeBlocks),
+    ("testMarkdownImagesPlaceholdersAndDataURI", testMarkdownImagesPlaceholdersAndDataURI),
+    ("testMarkdownHTMLSanitizationAndTruncatedFenceHealing", testMarkdownHTMLSanitizationAndTruncatedFenceHealing)
 ]
 
 var failed = 0

@@ -30,6 +30,9 @@ fi
 if [[ -d "$DEST_APP/Contents/PlugIns/JSONLPreview.appex" ]]; then
   pluginkit -r "$DEST_APP/Contents/PlugIns/JSONLPreview.appex" >/dev/null 2>&1 || true
 fi
+if [[ -d "$DEST_APP/Contents/PlugIns/MarkdownPreview.appex" ]]; then
+  pluginkit -r "$DEST_APP/Contents/PlugIns/MarkdownPreview.appex" >/dev/null 2>&1 || true
+fi
 
 echo "==> Installing to $DEST_APP..."
 rm -rf "$DEST_APP"
@@ -49,10 +52,12 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
 EOF
 fi
 
-echo "==> Registering LaunchServices & Quick Look extension..."
+echo "==> Registering LaunchServices & Quick Look extensions..."
 "$LSREGISTER" -f "$DEST_APP"
 pluginkit -a "$DEST_APP/Contents/PlugIns/JSONLPreview.appex"
 pluginkit -e use -i com.spaceviewer.app.jsonl-preview
+pluginkit -a "$DEST_APP/Contents/PlugIns/MarkdownPreview.appex"
+pluginkit -e use -i com.spaceviewer.app.markdown-preview
 
 # Preserve the user's pre-existing default open-with app for .jsonl
 if [[ -n "$EXISTING_JSONL_BUNDLE_ID" ]]; then
@@ -85,8 +90,9 @@ qlmanage -r >/dev/null 2>&1 || true
 qlmanage -r cache >/dev/null 2>&1 || true
 
 echo ""
-echo "==> Installed extension:"
+echo "==> Installed extensions:"
 pluginkit -m -v -i com.spaceviewer.app.jsonl-preview
+pluginkit -m -v -i com.spaceviewer.app.markdown-preview
 echo ""
-echo "Done! Press Space on any .jsonl file in Finder to preview,"
-echo "or open /Applications/SpaceViewer.app to configure max_lines / max_size."
+echo "Done! Press Space on any .jsonl or .md file in Finder to preview,"
+echo "or open /Applications/SpaceViewer.app to configure preview extensions and limits."
