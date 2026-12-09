@@ -5,6 +5,7 @@ public enum SpaceViewerConstants {
     public static let appBundleID = "com.spaceviewer.app"
     public static let jsonlExtensionBundleID = "com.spaceviewer.app.jsonl-preview"
     public static let markdownExtensionBundleID = "com.spaceviewer.app.markdown-preview"
+    public static let archiveExtensionBundleID = "com.spaceviewer.app.archive-preview"
     public static let jsonlUTI = "com.spaceviewer.jsonl"
     public static let configDirName = "space-viewer"
     public static let configFileName = "config.json"
@@ -12,6 +13,10 @@ public enum SpaceViewerConstants {
     public static let defaultIndent = 4
     public static let defaultMaxLineBytes = 131_072
     public static let defaultFontSize = 13
+
+    public static let defaultArchiveMaxEntries = 1_000
+    public static let defaultArchiveMaxScanBytes: Int64 = 16 * 1024 * 1024
+    public static let defaultArchiveMaxScanDurationSeconds: Double = 0.8
 }
 
 public struct EffectivePreviewConfig: Sendable, Equatable {

@@ -1,0 +1,1018 @@
+import CoreFoundation
+import Darwin
+import Foundation
+
+public struct ArchiveScanLimits: Sendable, Equatable {
+    public let maxEntries: Int
+    public let maxScanBytes: Int64
+    public let maxScanDurationSeconds: Double
+
+    public static let `default` = ArchiveScanLimits(
+        maxEntries: SpaceViewerConstants.defaultArchiveMaxEntries,
+        maxScanBytes: SpaceViewerConstants.defaultArchiveMaxScanBytes,
+        maxScanDurationSeconds: SpaceViewerConstants.defaultArchiveMaxScanDurationSeconds
+    )
+
+    public init(
+        maxEntries: Int = SpaceViewerConstants.defaultArchiveMaxEntries,
+        maxScanBytes: Int64 = SpaceViewerConstants.defaultArchiveMaxScanBytes,
+        maxScanDurationSeconds: Double = SpaceViewerConstants.defaultArchiveMaxScanDurationSeconds
+    ) {
+        self.maxEntries = max(1, maxEntries)
+        self.maxScanBytes = max(4096, maxScanBytes)
+        self.maxScanDurationSeconds = max(0.05, maxScanDurationSeconds)
+    }
+}
+
+public enum ArchiveEntryKind: Sendable, Equatable {
+    case directory
+    case file
+    case symlink(target: String?)
+}
+
+public struct ArchiveRawEntry: Sendable, Equatable {
+    public let path: String
+    public let kind: ArchiveEntryKind
+    public let size: UInt64?
+    public let isEncrypted: Bool
+
+    public init(path: String, kind: ArchiveEntryKind, size: UInt64? = nil, isEncrypted: Bool = false) {
+        self.path = path
+        self.kind = kind
+        self.size = size
+        self.isEncrypted = isEncrypted
+    }
+}
+
+public struct ArchiveTreeNode: Sendable, Equatable {
+    public let name: String
+    public let kind: ArchiveEntryKind
+    public let size: UInt64?
+    public let isEncrypted: Bool
+    public let children: [ArchiveTreeNode]
+
+    public init(
+        name: String,
+        kind: ArchiveEntryKind,
+        size: UInt64? = nil,
+        isEncrypted: Bool = false,
+        children: [ArchiveTreeNode] = []
+    ) {
+        self.name = name
+        self.kind = kind
+        self.size = size
+        self.isEncrypted = isEncrypted
+        self.children = children
+    }
+
+    public var isDirectory: Bool {
+        if case .directory = kind { return true }
+        return false
+    }
+}
+
+public struct ArchivePreviewData: Sendable, Equatable {
+    public let fileName: String
+    public let formatName: String
+    public let totalArchiveSize: UInt64
+    public let nodes: [ArchiveTreeNode]
+    public let fileCount: Int
+    public let folderCount: Int
+    public let encryptedFileCount: Int
+    public let allEntriesEncrypted: Bool
+    public let isHeaderEncrypted: Bool
+    public let filteredNoiseCount: Int
+    public let stoppedByEntryLimit: Bool
+    public let stoppedByScanBudget: Bool
+    public let bytesScanned: Int64
+    public let singleStreamFilter: String?
+
+    public init(
+        fileName: String,
+        formatName: String,
+        totalArchiveSize: UInt64,
+        nodes: [ArchiveTreeNode],
+        fileCount: Int,
+        folderCount: Int,
+        encryptedFileCount: Int,
+        allEntriesEncrypted: Bool,
+        isHeaderEncrypted: Bool,
+        filteredNoiseCount: Int,
+        stoppedByEntryLimit: Bool,
+        stoppedByScanBudget: Bool,
+        bytesScanned: Int64,
+        singleStreamFilter: String?
+    ) {
+        self.fileName = fileName
+        self.formatName = formatName
+        self.totalArchiveSize = totalArchiveSize
+        self.nodes = nodes
+        self.fileCount = fileCount
+        self.folderCount = folderCount
+        self.encryptedFileCount = encryptedFileCount
+        self.allEntriesEncrypted = allEntriesEncrypted
+        self.isHeaderEncrypted = isHeaderEncrypted
+        self.filteredNoiseCount = filteredNoiseCount
+        self.stoppedByEntryLimit = stoppedByEntryLimit
+        self.stoppedByScanBudget = stoppedByScanBudget
+        self.bytesScanned = bytesScanned
+        self.singleStreamFilter = singleStreamFilter
+    }
+
+    public var isEmpty: Bool {
+        nodes.isEmpty
+    }
+
+    public var hasEncryptedContent: Bool {
+        isHeaderEncrypted || encryptedFileCount > 0 || allEntriesEncrypted
+    }
+}
+
+public enum ArchivePreviewContent: Sendable {
+    case archive(ArchivePreviewData)
+    case jsonl(JSONLPreviewData)
+}
+
+public enum ArchiveReadError: LocalizedError, Equatable {
+    case libraryUnavailable
+    case cannotOpenFile(String)
+    case unrecognizedFormat
+    case corruptedArchive(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .libraryUnavailable:
+            return "系统 libarchive 不可用"
+        case .cannotOpenFile(let msg):
+            return "无法打开文件：\(msg)"
+        case .unrecognizedFormat:
+            return "不是受支持的压缩包格式，或文件已损坏"
+        case .corruptedArchive(let msg):
+            return msg.isEmpty ? "压缩包解析失败或文件已损坏" : msg
+        }
+    }
+}
+
+// MARK: - Path Decoding (UTF-8 -> GB18030 -> Big5 -> Shift-JIS -> Latin-1)
+
+public enum ArchivePathDecoder {
+    private static let fallbackEncodings: [String.Encoding] = {
+        let cfEncodings: [CFStringEncodings] = [
+            .GB_18030_2000,
+            .big5,
+            .shiftJIS
+        ]
+        var list: [String.Encoding] = cfEncodings.compactMap { cfEnc in
+            let nsEnc = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(cfEnc.rawValue))
+            guard nsEnc != UInt(kCFStringEncodingInvalidId) else { return nil }
+            return String.Encoding(rawValue: nsEnc)
+        }
+        list.append(.isoLatin1)
+        return list
+    }()
+
+    public static func decodeRawBytes(_ bytes: [UInt8]) -> String {
+        guard !bytes.isEmpty else { return "" }
+        if let utf8 = String(bytes: bytes, encoding: .utf8) {
+            return utf8
+        }
+        let data = Data(bytes)
+        for encoding in fallbackEncodings {
+            if let decoded = String(data: data, encoding: encoding), !decoded.isEmpty {
+                return decoded
+            }
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    fileprivate static func decodeCString(_ ptr: UnsafePointer<CChar>?) -> String? {
+        guard let ptr else { return nil }
+        let len = strlen(ptr)
+        guard len > 0 else { return "" }
+        let bytes = UnsafeRawBufferPointer(start: ptr, count: len)
+        return decodeRawBytes(Array(bytes))
+    }
+}
+
+// MARK: - Tree Builder & Finder Noise Filtering
+
+public enum ArchiveTreeBuilder {
+    public struct BuildResult: Sendable, Equatable {
+        public let nodes: [ArchiveTreeNode]
+        public let fileCount: Int
+        public let folderCount: Int
+        public let encryptedFileCount: Int
+        public let allEntriesEncrypted: Bool
+    }
+
+    public static func normalizePath(_ rawPath: String) -> (components: [String], hasTrailingSlash: Bool) {
+        let unified = rawPath.replacingOccurrences(of: "\\", with: "/")
+        let hasTrailingSlash = unified.hasSuffix("/")
+        var components: [String] = []
+        for part in unified.split(separator: "/", omittingEmptySubsequences: true) {
+            if part == "." { continue }
+            components.append(String(part))
+        }
+        return (components, hasTrailingSlash)
+    }
+
+    public static func isFinderNoise(components: [String]) -> Bool {
+        guard !components.isEmpty else { return true }
+        if components.contains("__MACOSX") {
+            return true
+        }
+        if let last = components.last {
+            if last == ".DS_Store" {
+                return true
+            }
+            if last.hasPrefix("._") && last.count > 2 {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func buildTree(from entries: [ArchiveRawEntry]) -> BuildResult {
+        let root = MutableNode(name: "", kind: .directory)
+
+        for entry in entries {
+            let (components, hasTrailingSlash) = normalizePath(entry.path)
+            guard !components.isEmpty else { continue }
+            guard !isFinderNoise(components: components) else { continue }
+
+            let effectiveKind: ArchiveEntryKind
+            if hasTrailingSlash, case .file = entry.kind {
+                effectiveKind = .directory
+            } else {
+                effectiveKind = entry.kind
+            }
+
+            var current = root
+            if components.count > 1 {
+                for dirName in components.dropLast() {
+                    current = current.getOrCreateChildDirectory(named: dirName)
+                }
+            }
+
+            let leafName = components[components.count - 1]
+            switch effectiveKind {
+            case .directory:
+                let dirNode = current.getOrCreateChildDirectory(named: leafName)
+                if entry.isEncrypted {
+                    dirNode.explicitlyEncrypted = true
+                }
+            case .file, .symlink:
+                if let existing = current.childrenByName[leafName] {
+                    if !existing.isDirectory {
+                        existing.kind = effectiveKind
+                        existing.size = entry.size
+                        existing.explicitlyEncrypted = existing.explicitlyEncrypted || entry.isEncrypted
+                    }
+                } else {
+                    let leaf = MutableNode(
+                        name: leafName,
+                        kind: effectiveKind,
+                        size: entry.size,
+                        explicitlyEncrypted: entry.isEncrypted
+                    )
+                    current.childrenByName[leafName] = leaf
+                }
+            }
+        }
+
+        var fileCount = 0
+        var folderCount = 0
+        var encryptedFileCount = 0
+
+        func freeze(_ node: MutableNode) -> ArchiveTreeNode {
+            if node.isDirectory {
+                let frozenChildren = node.childrenByName.values
+                    .map(freeze)
+                    .sorted(by: compareNodes)
+
+                let effectiveEncrypted: Bool
+                if node.explicitlyEncrypted {
+                    effectiveEncrypted = true
+                } else if !frozenChildren.isEmpty {
+                    effectiveEncrypted = frozenChildren.allSatisfy(\.isEncrypted)
+                } else {
+                    effectiveEncrypted = false
+                }
+
+                folderCount += 1
+                return ArchiveTreeNode(
+                    name: node.name,
+                    kind: .directory,
+                    size: nil,
+                    isEncrypted: effectiveEncrypted,
+                    children: frozenChildren
+                )
+            } else {
+                fileCount += 1
+                if node.explicitlyEncrypted {
+                    encryptedFileCount += 1
+                }
+                return ArchiveTreeNode(
+                    name: node.name,
+                    kind: node.kind,
+                    size: node.size,
+                    isEncrypted: node.explicitlyEncrypted,
+                    children: []
+                )
+            }
+        }
+
+        let topNodes = root.childrenByName.values
+            .map(freeze)
+            .sorted(by: compareNodes)
+
+        let allEncrypted: Bool
+        if fileCount > 0 {
+            allEncrypted = (encryptedFileCount == fileCount)
+        } else if !topNodes.isEmpty {
+            allEncrypted = topNodes.allSatisfy(\.isEncrypted)
+        } else {
+            allEncrypted = false
+        }
+
+        return BuildResult(
+            nodes: topNodes,
+            fileCount: fileCount,
+            folderCount: folderCount,
+            encryptedFileCount: encryptedFileCount,
+            allEntriesEncrypted: allEncrypted
+        )
+    }
+
+    private static func compareNodes(_ lhs: ArchiveTreeNode, _ rhs: ArchiveTreeNode) -> Bool {
+        if lhs.isDirectory != rhs.isDirectory {
+            return lhs.isDirectory
+        }
+        let cmp = lhs.name.localizedStandardCompare(rhs.name)
+        if cmp != .orderedSame {
+            return cmp == .orderedAscending
+        }
+        return lhs.name < rhs.name
+    }
+
+    private final class MutableNode {
+        let name: String
+        var kind: ArchiveEntryKind
+        var size: UInt64?
+        var explicitlyEncrypted: Bool
+        var childrenByName: [String: MutableNode] = [:]
+
+        var isDirectory: Bool {
+            if case .directory = kind { return true }
+            return false
+        }
+
+        init(
+            name: String,
+            kind: ArchiveEntryKind,
+            size: UInt64? = nil,
+            explicitlyEncrypted: Bool = false
+        ) {
+            self.name = name
+            self.kind = kind
+            self.size = size
+            self.explicitlyEncrypted = explicitlyEncrypted
+        }
+
+        func getOrCreateChildDirectory(named childName: String) -> MutableNode {
+            if let existing = childrenByName[childName] {
+                if !existing.isDirectory {
+                    existing.kind = .directory
+                    existing.size = nil
+                }
+                return existing
+            }
+            let dir = MutableNode(name: childName, kind: .directory)
+            childrenByName[childName] = dir
+            return dir
+        }
+    }
+}
+
+// MARK: - Dynamic libarchive.2.dylib Loader & Bounded Reader
+
+private final class LibArchiveLibrary: @unchecked Sendable {
+    typealias ReadCallback = @convention(c) (OpaquePointer?, UnsafeMutableRawPointer?, UnsafeMutablePointer<UnsafeRawPointer?>?) -> Int
+    typealias SeekCallback = @convention(c) (OpaquePointer?, UnsafeMutableRawPointer?, Int64, Int32) -> Int64
+    typealias SkipCallback = @convention(c) (OpaquePointer?, UnsafeMutableRawPointer?, Int64) -> Int64
+
+    static let archiveEOF: Int32 = 1
+    static let archiveOK: Int32 = 0
+    static let archiveWarn: Int32 = -20
+
+    static let shared: LibArchiveLibrary? = LibArchiveLibrary()
+
+    private let handle: UnsafeMutableRawPointer
+
+    let readNew: @convention(c) () -> OpaquePointer?
+    let readFree: @convention(c) (OpaquePointer?) -> Int32
+    let supportFormatZip: @convention(c) (OpaquePointer?) -> Int32
+    let supportFormat7zip: @convention(c) (OpaquePointer?) -> Int32
+    let supportFormatTar: @convention(c) (OpaquePointer?) -> Int32
+    let supportFormatEmpty: @convention(c) (OpaquePointer?) -> Int32
+    let supportFormatRaw: @convention(c) (OpaquePointer?) -> Int32
+    let supportFilterGzip: @convention(c) (OpaquePointer?) -> Int32
+    let supportFilterBzip2: @convention(c) (OpaquePointer?) -> Int32
+    let supportFilterXZ: @convention(c) (OpaquePointer?) -> Int32
+    let supportFilterLZMA: @convention(c) (OpaquePointer?) -> Int32
+    let supportFilterCompress: @convention(c) (OpaquePointer?) -> Int32
+    let setOptions: @convention(c) (OpaquePointer?, UnsafePointer<CChar>?) -> Int32
+    let setReadCallback: @convention(c) (OpaquePointer?, ReadCallback?) -> Int32
+    let setSeekCallback: @convention(c) (OpaquePointer?, SeekCallback?) -> Int32
+    let setSkipCallback: @convention(c) (OpaquePointer?, SkipCallback?) -> Int32
+    let setCallbackData: @convention(c) (OpaquePointer?, UnsafeMutableRawPointer?) -> Int32
+    let readOpen1: @convention(c) (OpaquePointer?) -> Int32
+    let readNextHeader: @convention(c) (OpaquePointer?, UnsafeMutablePointer<OpaquePointer?>?) -> Int32
+    let readData: @convention(c) (OpaquePointer?, UnsafeMutableRawPointer?, Int) -> Int
+    let formatName: @convention(c) (OpaquePointer?) -> UnsafePointer<CChar>?
+    let filterName: @convention(c) (OpaquePointer?, Int32) -> UnsafePointer<CChar>?
+    let hasEncryptedEntries: @convention(c) (OpaquePointer?) -> Int32
+    let errorString: @convention(c) (OpaquePointer?) -> UnsafePointer<CChar>?
+    let entryPathname: @convention(c) (OpaquePointer?) -> UnsafePointer<CChar>?
+    let entryPathnameUTF8: @convention(c) (OpaquePointer?) -> UnsafePointer<CChar>?
+    let entrySymlink: @convention(c) (OpaquePointer?) -> UnsafePointer<CChar>?
+    let entrySymlinkUTF8: @convention(c) (OpaquePointer?) -> UnsafePointer<CChar>?
+    let entryFiletype: @convention(c) (OpaquePointer?) -> mode_t
+    let entrySize: @convention(c) (OpaquePointer?) -> Int64
+    let entrySizeIsSet: @convention(c) (OpaquePointer?) -> Int32
+    let entryIsEncrypted: @convention(c) (OpaquePointer?) -> Int32
+    let entryIsDataEncrypted: @convention(c) (OpaquePointer?) -> Int32
+    let entryIsMetadataEncrypted: @convention(c) (OpaquePointer?) -> Int32
+
+    private init?() {
+        guard let h = dlopen("/usr/lib/libarchive.2.dylib", RTLD_LAZY | RTLD_LOCAL) else {
+            return nil
+        }
+        self.handle = h
+
+        func load<T>(_ name: String, as type: T.Type) -> T? {
+            guard let sym = dlsym(h, name) else { return nil }
+            return unsafeBitCast(sym, to: type)
+        }
+
+        guard
+            let readNew = load("archive_read_new", as: (@convention(c) () -> OpaquePointer?).self),
+            let readFree = load("archive_read_free", as: (@convention(c) (OpaquePointer?) -> Int32).self),
+            let supportFormatZip = load("archive_read_support_format_zip", as: (@convention(c) (OpaquePointer?) -> Int32).self),
+            let supportFormat7zip = load("archive_read_support_format_7zip", as: (@convention(c) (OpaquePointer?) -> Int32).self),
+            let supportFormatTar = load("archive_read_support_format_tar", as: (@convention(c) (OpaquePointer?) -> Int32).self),
+            let supportFormatEmpty = load("archive_read_support_format_empty", as: (@convention(c) (OpaquePointer?) -> Int32).self),
+            let supportFormatRaw = load("archive_read_support_format_raw", as: (@convention(c) (OpaquePointer?) -> Int32).self),
+            let supportFilterGzip = load("archive_read_support_filter_gzip", as: (@convention(c) (OpaquePointer?) -> Int32).self),
+            let supportFilterBzip2 = load("archive_read_support_filter_bzip2", as: (@convention(c) (OpaquePointer?) -> Int32).self),
+            let supportFilterXZ = load("archive_read_support_filter_xz", as: (@convention(c) (OpaquePointer?) -> Int32).self),
+            let supportFilterLZMA = load("archive_read_support_filter_lzma", as: (@convention(c) (OpaquePointer?) -> Int32).self),
+            let supportFilterCompress = load("archive_read_support_filter_compress", as: (@convention(c) (OpaquePointer?) -> Int32).self),
+            let setOptions = load("archive_read_set_options", as: (@convention(c) (OpaquePointer?, UnsafePointer<CChar>?) -> Int32).self),
+            let setReadCallback = load("archive_read_set_read_callback", as: (@convention(c) (OpaquePointer?, ReadCallback?) -> Int32).self),
+            let setSeekCallback = load("archive_read_set_seek_callback", as: (@convention(c) (OpaquePointer?, SeekCallback?) -> Int32).self),
+            let setSkipCallback = load("archive_read_set_skip_callback", as: (@convention(c) (OpaquePointer?, SkipCallback?) -> Int32).self),
+            let setCallbackData = load("archive_read_set_callback_data", as: (@convention(c) (OpaquePointer?, UnsafeMutableRawPointer?) -> Int32).self),
+            let readOpen1 = load("archive_read_open1", as: (@convention(c) (OpaquePointer?) -> Int32).self),
+            let readNextHeader = load("archive_read_next_header", as: (@convention(c) (OpaquePointer?, UnsafeMutablePointer<OpaquePointer?>?) -> Int32).self),
+            let readData = load("archive_read_data", as: (@convention(c) (OpaquePointer?, UnsafeMutableRawPointer?, Int) -> Int).self),
+            let formatName = load("archive_format_name", as: (@convention(c) (OpaquePointer?) -> UnsafePointer<CChar>?).self),
+            let filterName = load("archive_filter_name", as: (@convention(c) (OpaquePointer?, Int32) -> UnsafePointer<CChar>?).self),
+            let hasEncryptedEntries = load("archive_read_has_encrypted_entries", as: (@convention(c) (OpaquePointer?) -> Int32).self),
+            let errorString = load("archive_error_string", as: (@convention(c) (OpaquePointer?) -> UnsafePointer<CChar>?).self),
+            let entryPathname = load("archive_entry_pathname", as: (@convention(c) (OpaquePointer?) -> UnsafePointer<CChar>?).self),
+            let entryPathnameUTF8 = load("archive_entry_pathname_utf8", as: (@convention(c) (OpaquePointer?) -> UnsafePointer<CChar>?).self),
+            let entrySymlink = load("archive_entry_symlink", as: (@convention(c) (OpaquePointer?) -> UnsafePointer<CChar>?).self),
+            let entrySymlinkUTF8 = load("archive_entry_symlink_utf8", as: (@convention(c) (OpaquePointer?) -> UnsafePointer<CChar>?).self),
+            let entryFiletype = load("archive_entry_filetype", as: (@convention(c) (OpaquePointer?) -> mode_t).self),
+            let entrySize = load("archive_entry_size", as: (@convention(c) (OpaquePointer?) -> Int64).self),
+            let entrySizeIsSet = load("archive_entry_size_is_set", as: (@convention(c) (OpaquePointer?) -> Int32).self),
+            let entryIsEncrypted = load("archive_entry_is_encrypted", as: (@convention(c) (OpaquePointer?) -> Int32).self),
+            let entryIsDataEncrypted = load("archive_entry_is_data_encrypted", as: (@convention(c) (OpaquePointer?) -> Int32).self),
+            let entryIsMetadataEncrypted = load("archive_entry_is_metadata_encrypted", as: (@convention(c) (OpaquePointer?) -> Int32).self)
+        else {
+            dlclose(h)
+            return nil
+        }
+
+        self.readNew = readNew
+        self.readFree = readFree
+        self.supportFormatZip = supportFormatZip
+        self.supportFormat7zip = supportFormat7zip
+        self.supportFormatTar = supportFormatTar
+        self.supportFormatEmpty = supportFormatEmpty
+        self.supportFormatRaw = supportFormatRaw
+        self.supportFilterGzip = supportFilterGzip
+        self.supportFilterBzip2 = supportFilterBzip2
+        self.supportFilterXZ = supportFilterXZ
+        self.supportFilterLZMA = supportFilterLZMA
+        self.supportFilterCompress = supportFilterCompress
+        self.setOptions = setOptions
+        self.setReadCallback = setReadCallback
+        self.setSeekCallback = setSeekCallback
+        self.setSkipCallback = setSkipCallback
+        self.setCallbackData = setCallbackData
+        self.readOpen1 = readOpen1
+        self.readNextHeader = readNextHeader
+        self.readData = readData
+        self.formatName = formatName
+        self.filterName = filterName
+        self.hasEncryptedEntries = hasEncryptedEntries
+        self.errorString = errorString
+        self.entryPathname = entryPathname
+        self.entryPathnameUTF8 = entryPathnameUTF8
+        self.entrySymlink = entrySymlink
+        self.entrySymlinkUTF8 = entrySymlinkUTF8
+        self.entryFiletype = entryFiletype
+        self.entrySize = entrySize
+        self.entrySizeIsSet = entrySizeIsSet
+        self.entryIsEncrypted = entryIsEncrypted
+        self.entryIsDataEncrypted = entryIsDataEncrypted
+        self.entryIsMetadataEncrypted = entryIsMetadataEncrypted
+    }
+}
+
+private final class BoundedReadContext {
+    let fd: Int32
+    let fileSize: Int64
+    let maxScanBytes: Int64
+    let probeMaxBytes: Int64
+    let deadlineNs: UInt64
+    let buffer: UnsafeMutableRawPointer
+    let bufferSize: Int = 32_768
+
+    var enforceBudget: Bool = false
+    var probeBytesRead: Int64 = 0
+    var scanBytesRead: Int64 = 0
+    var stoppedByBudget: Bool = false
+
+    init(fd: Int32, fileSize: Int64, maxScanBytes: Int64, maxDurationSeconds: Double) {
+        self.fd = fd
+        self.fileSize = fileSize
+        self.maxScanBytes = maxScanBytes
+        self.probeMaxBytes = max(maxScanBytes, 512 * 1024)
+        let durationNs = UInt64(max(0.05, maxDurationSeconds) * 1_000_000_000.0)
+        self.deadlineNs = DispatchTime.now().uptimeNanoseconds &+ durationNs
+        self.buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 16)
+    }
+
+    deinit {
+        buffer.deallocate()
+    }
+}
+
+private let boundedReadCallback: LibArchiveLibrary.ReadCallback = { _, clientData, outBuffer in
+    guard let clientData else { return -1 }
+    let ctx = Unmanaged<BoundedReadContext>.fromOpaque(clientData).takeUnretainedValue()
+
+    let currentRead = ctx.enforceBudget ? ctx.scanBytesRead : ctx.probeBytesRead
+    let activeLimit = ctx.enforceBudget ? ctx.maxScanBytes : ctx.probeMaxBytes
+    if currentRead >= activeLimit || DispatchTime.now().uptimeNanoseconds >= ctx.deadlineNs {
+        ctx.stoppedByBudget = true
+        return 0
+    }
+
+    let remaining = activeLimit - currentRead
+    let toRead = Int(min(Int64(ctx.bufferSize), remaining))
+    let count = Darwin.read(ctx.fd, ctx.buffer, toRead)
+    if count > 0 {
+        if ctx.enforceBudget {
+            ctx.scanBytesRead += Int64(count)
+        } else {
+            ctx.probeBytesRead += Int64(count)
+        }
+        outBuffer?.pointee = UnsafeRawPointer(ctx.buffer)
+    }
+    return count
+}
+
+private let boundedSeekCallback: LibArchiveLibrary.SeekCallback = { _, clientData, offset, whence in
+    guard let clientData else { return -1 }
+    let ctx = Unmanaged<BoundedReadContext>.fromOpaque(clientData).takeUnretainedValue()
+    return Int64(Darwin.lseek(ctx.fd, off_t(offset), whence))
+}
+
+private let boundedSkipCallback: LibArchiveLibrary.SkipCallback = { _, clientData, request in
+    guard let clientData, request > 0 else { return 0 }
+    let ctx = Unmanaged<BoundedReadContext>.fromOpaque(clientData).takeUnretainedValue()
+    let current = Int64(Darwin.lseek(ctx.fd, 0, SEEK_CUR))
+    guard current >= 0 else { return 0 }
+    let target = min(ctx.fileSize, current + request)
+    let moved = Int64(Darwin.lseek(ctx.fd, off_t(target), SEEK_SET))
+    guard moved >= current else { return 0 }
+    return moved - current
+}
+
+// MARK: - Public ArchiveReader
+
+public enum ArchiveReader {
+    public static func load(
+        url: URL,
+        config: EffectivePreviewConfig = SpaceViewerConfig.default.effective(),
+        limits: ArchiveScanLimits = .default
+    ) throws -> ArchivePreviewContent {
+        guard let lib = LibArchiveLibrary.shared else {
+            throw ArchiveReadError.libraryUnavailable
+        }
+
+        let fd = Darwin.open(url.path, O_RDONLY)
+        if fd < 0 {
+            let errMsg = String(cString: strerror(errno))
+            throw ArchiveReadError.cannotOpenFile(errMsg)
+        }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            let errMsg = String(cString: strerror(errno))
+            throw ArchiveReadError.cannotOpenFile(errMsg)
+        }
+
+        let fileSize = UInt64(max(0, st.st_size))
+        let fileName = url.lastPathComponent
+
+        if fileSize == 0 {
+            return .archive(
+                ArchivePreviewData(
+                    fileName: fileName,
+                    formatName: "",
+                    totalArchiveSize: 0,
+                    nodes: [],
+                    fileCount: 0,
+                    folderCount: 0,
+                    encryptedFileCount: 0,
+                    allEntriesEncrypted: false,
+                    isHeaderEncrypted: false,
+                    filteredNoiseCount: 0,
+                    stoppedByEntryLimit: false,
+                    stoppedByScanBudget: false,
+                    bytesScanned: 0,
+                    singleStreamFilter: nil
+                )
+            )
+        }
+
+        guard let archive = lib.readNew() else {
+            throw ArchiveReadError.libraryUnavailable
+        }
+        defer { _ = lib.readFree(archive) }
+
+        _ = lib.supportFormatZip(archive)
+        _ = lib.supportFormat7zip(archive)
+        _ = lib.supportFormatTar(archive)
+        _ = lib.supportFormatEmpty(archive)
+        _ = lib.supportFormatRaw(archive)
+
+        _ = lib.supportFilterGzip(archive)
+        _ = lib.supportFilterBzip2(archive)
+        _ = lib.supportFilterXZ(archive)
+        _ = lib.supportFilterLZMA(archive)
+        _ = lib.supportFilterCompress(archive)
+        // Prevent libarchive from decompressing/decrypting __MACOSX/._* AppleDouble payloads
+        // (which fails on encrypted macOS ZIPs); ArchiveTreeBuilder filters Finder noise directly.
+        _ = lib.setOptions(archive, "zip:!mac-ext")
+
+        let ctx = BoundedReadContext(
+            fd: fd,
+            fileSize: Int64(fileSize),
+            maxScanBytes: limits.maxScanBytes,
+            maxDurationSeconds: limits.maxScanDurationSeconds
+        )
+
+        _ = lib.setReadCallback(archive, boundedReadCallback)
+        _ = lib.setSeekCallback(archive, boundedSeekCallback)
+        _ = lib.setSkipCallback(archive, boundedSkipCallback)
+        _ = lib.setCallbackData(archive, Unmanaged.passUnretained(ctx).toOpaque())
+
+        let openRC = lib.readOpen1(archive)
+        if openRC != LibArchiveLibrary.archiveOK && openRC != LibArchiveLibrary.archiveWarn {
+            let err = currentErrorString(lib, archive)
+            if isEncryptionError(err) || lib.hasEncryptedEntries(archive) > 0 {
+                return .archive(makeHeaderEncryptedData(fileName: fileName, totalSize: fileSize, bytesScanned: ctx.probeBytesRead))
+            }
+            if ctx.stoppedByBudget {
+                return .archive(
+                    ArchivePreviewData(
+                        fileName: fileName,
+                        formatName: "",
+                        totalArchiveSize: fileSize,
+                        nodes: [],
+                        fileCount: 0,
+                        folderCount: 0,
+                        encryptedFileCount: 0,
+                        allEntriesEncrypted: false,
+                        isHeaderEncrypted: false,
+                        filteredNoiseCount: 0,
+                        stoppedByEntryLimit: false,
+                        stoppedByScanBudget: true,
+                        bytesScanned: ctx.probeBytesRead,
+                        singleStreamFilter: nil
+                    )
+                )
+            }
+            throw ArchiveReadError.corruptedArchive(err)
+        }
+
+        // Format probing has completed; enforce the caller's scan budget on entry traversal.
+        ctx.enforceBudget = true
+
+        var rawEntries: [ArchiveRawEntry] = []
+        rawEntries.reserveCapacity(min(limits.maxEntries, 256))
+
+        var filteredNoiseCount = 0
+        var stoppedByEntryLimit = false
+        var stoppedByScanBudget = false
+        var headerEncrypted = false
+        var detectedFormat = ""
+        var detectedFilter = ""
+
+        let maxRawHeaders = max(limits.maxEntries * 8, limits.maxEntries + 4_000)
+        var rawHeaderCount = 0
+
+        while rawHeaderCount < maxRawHeaders {
+            var entryPtr: OpaquePointer?
+            let rc = lib.readNextHeader(archive, &entryPtr)
+
+            if rc == LibArchiveLibrary.archiveEOF {
+                break
+            }
+
+            if rc != LibArchiveLibrary.archiveOK && rc != LibArchiveLibrary.archiveWarn {
+                if ctx.stoppedByBudget {
+                    stoppedByScanBudget = true
+                    break
+                }
+                let err = currentErrorString(lib, archive)
+                if rawEntries.isEmpty && (isEncryptionError(err) || lib.hasEncryptedEntries(archive) > 0) {
+                    headerEncrypted = true
+                    break
+                }
+                if !rawEntries.isEmpty {
+                    // Partial entries already recovered before error/EOF
+                    break
+                }
+                throw ArchiveReadError.corruptedArchive(err)
+            }
+
+            guard let entry = entryPtr else { continue }
+            rawHeaderCount += 1
+
+            if detectedFormat.isEmpty {
+                detectedFormat = lib.formatName(archive).map { String(cString: $0) } ?? ""
+                detectedFilter = lib.filterName(archive, 0).map { String(cString: $0) } ?? "none"
+
+                if detectedFormat == "raw" {
+                    if detectedFilter.isEmpty || detectedFilter == "none" {
+                        throw ArchiveReadError.unrecognizedFormat
+                    }
+                    return try handleSingleCompressedStream(
+                        lib: lib,
+                        archive: archive,
+                        entry: entry,
+                        ctx: ctx,
+                        fileName: fileName,
+                        filterName: detectedFilter,
+                        totalArchiveSize: fileSize,
+                        config: config
+                    )
+                }
+            }
+
+            let path = decodeEntryPathname(lib: lib, entry: entry)
+            let (components, hasTrailingSlash) = ArchiveTreeBuilder.normalizePath(path)
+            if components.isEmpty {
+                continue
+            }
+            if ArchiveTreeBuilder.isFinderNoise(components: components) {
+                filteredNoiseCount += 1
+                continue
+            }
+
+            if rawEntries.count >= limits.maxEntries {
+                stoppedByEntryLimit = true
+                break
+            }
+
+            let mode = lib.entryFiletype(entry) & S_IFMT
+            let kind: ArchiveEntryKind
+            if mode == S_IFDIR || hasTrailingSlash {
+                kind = .directory
+            } else if mode == S_IFLNK {
+                let target = decodeEntrySymlink(lib: lib, entry: entry)
+                kind = .symlink(target: target)
+            } else {
+                kind = .file
+            }
+
+            let size: UInt64?
+            if case .directory = kind {
+                size = nil
+            } else if lib.entrySizeIsSet(entry) != 0 {
+                let rawSize = lib.entrySize(entry)
+                size = rawSize >= 0 ? UInt64(rawSize) : nil
+            } else {
+                size = nil
+            }
+
+            let encrypted =
+                lib.entryIsEncrypted(entry) != 0 ||
+                lib.entryIsDataEncrypted(entry) != 0 ||
+                lib.entryIsMetadataEncrypted(entry) != 0
+
+            rawEntries.append(
+                ArchiveRawEntry(
+                    path: path,
+                    kind: kind,
+                    size: size,
+                    isEncrypted: encrypted
+                )
+            )
+        }
+
+        if headerEncrypted {
+            return .archive(makeHeaderEncryptedData(fileName: fileName, totalSize: fileSize, bytesScanned: ctx.scanBytesRead))
+        }
+
+        let built = ArchiveTreeBuilder.buildTree(from: rawEntries)
+        return .archive(
+            ArchivePreviewData(
+                fileName: fileName,
+                formatName: friendlyFormatLabel(format: detectedFormat, filter: detectedFilter),
+                totalArchiveSize: fileSize,
+                nodes: built.nodes,
+                fileCount: built.fileCount,
+                folderCount: built.folderCount,
+                encryptedFileCount: built.encryptedFileCount,
+                allEntriesEncrypted: built.allEntriesEncrypted,
+                isHeaderEncrypted: false,
+                filteredNoiseCount: filteredNoiseCount,
+                stoppedByEntryLimit: stoppedByEntryLimit,
+                stoppedByScanBudget: stoppedByScanBudget,
+                bytesScanned: ctx.scanBytesRead > 0 ? ctx.scanBytesRead : ctx.probeBytesRead,
+                singleStreamFilter: nil
+            )
+        )
+    }
+
+    // MARK: - Single-File Compressed Streams (.jsonl.gz / .sql.gz / etc.)
+
+    private static func handleSingleCompressedStream(
+        lib: LibArchiveLibrary,
+        archive: OpaquePointer,
+        entry: OpaquePointer,
+        ctx: BoundedReadContext,
+        fileName: String,
+        filterName: String,
+        totalArchiveSize: UInt64,
+        config: EffectivePreviewConfig
+    ) throws -> ArchivePreviewContent {
+        let strippedName = stripCompressionExtension(from: fileName)
+        let headerRawName = decodeEntryPathname(lib: lib, entry: entry)
+        let headerName = ArchiveTreeBuilder.normalizePath(headerRawName).components.last
+
+        let innerName: String
+        if strippedName.lowercased().hasSuffix(".jsonl") {
+            innerName = strippedName
+        } else if let headerName, !headerName.isEmpty, headerName != "data" {
+            innerName = headerName
+        } else if !strippedName.isEmpty {
+            innerName = strippedName
+        } else {
+            innerName = fileName
+        }
+
+        if innerName.lowercased().hasSuffix(".jsonl") {
+            var readBuf = [UInt8](repeating: 0, count: 32_768)
+            let head = try StreamReader.readHeadLines(
+                totalFileSize: totalArchiveSize,
+                maxLines: config.maxLines,
+                maxTotalBytes: config.maxSizeBytes,
+                maxLineBytes: config.maxLineBytes
+            ) { maxCount in
+                guard maxCount > 0 else { return Data() }
+                if ctx.stoppedByBudget { return Data() }
+                let toRead = min(maxCount, readBuf.count)
+                let n = readBuf.withUnsafeMutableBytes { rawBuf in
+                    lib.readData(archive, rawBuf.baseAddress, toRead)
+                }
+                if n <= 0 {
+                    return Data()
+                }
+                return Data(readBuf[0..<n])
+            }
+            let formatted = JSONLFormatter.format(head: head, fileName: fileName, config: config)
+            return .jsonl(formatted)
+        }
+
+        let singleNode = ArchiveTreeNode(
+            name: innerName,
+            kind: .file,
+            size: nil,
+            isEncrypted: false,
+            children: []
+        )
+
+        return .archive(
+            ArchivePreviewData(
+                fileName: fileName,
+                formatName: filterName.uppercased(),
+                totalArchiveSize: totalArchiveSize,
+                nodes: [singleNode],
+                fileCount: 1,
+                folderCount: 0,
+                encryptedFileCount: 0,
+                allEntriesEncrypted: false,
+                isHeaderEncrypted: false,
+                filteredNoiseCount: 0,
+                stoppedByEntryLimit: false,
+                stoppedByScanBudget: false,
+                bytesScanned: ctx.scanBytesRead > 0 ? ctx.scanBytesRead : ctx.probeBytesRead,
+                singleStreamFilter: filterName
+            )
+        )
+    }
+
+    // MARK: - Helpers
+
+    private static func decodeEntryPathname(lib: LibArchiveLibrary, entry: OpaquePointer) -> String {
+        if let utf8Ptr = lib.entryPathnameUTF8(entry) {
+            let s = String(cString: utf8Ptr)
+            if !s.isEmpty {
+                return s
+            }
+        }
+        return ArchivePathDecoder.decodeCString(lib.entryPathname(entry)) ?? ""
+    }
+
+    private static func decodeEntrySymlink(lib: LibArchiveLibrary, entry: OpaquePointer) -> String? {
+        if let utf8Ptr = lib.entrySymlinkUTF8(entry) {
+            let s = String(cString: utf8Ptr)
+            if !s.isEmpty {
+                return s
+            }
+        }
+        if let decoded = ArchivePathDecoder.decodeCString(lib.entrySymlink(entry)), !decoded.isEmpty {
+            return decoded
+        }
+        return nil
+    }
+
+    private static func currentErrorString(_ lib: LibArchiveLibrary, _ archive: OpaquePointer) -> String {
+        lib.errorString(archive).map { String(cString: $0) } ?? ""
+    }
+
+    private static func isEncryptionError(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("encrypt") || lower.contains("passphrase") || lower.contains("password")
+    }
+
+    private static func makeHeaderEncryptedData(
+        fileName: String,
+        totalSize: UInt64,
+        bytesScanned: Int64
+    ) -> ArchivePreviewData {
+        ArchivePreviewData(
+            fileName: fileName,
+            formatName: "",
+            totalArchiveSize: totalSize,
+            nodes: [],
+            fileCount: 0,
+            folderCount: 0,
+            encryptedFileCount: 0,
+            allEntriesEncrypted: true,
+            isHeaderEncrypted: true,
+            filteredNoiseCount: 0,
+            stoppedByEntryLimit: false,
+            stoppedByScanBudget: false,
+            bytesScanned: bytesScanned,
+            singleStreamFilter: nil
+        )
+    }
+
+    private static func stripCompressionExtension(from fileName: String) -> String {
+        let suffixes = [".gz", ".gzip", ".bz2", ".bzip2", ".xz", ".lzma", ".z"]
+        let lower = fileName.lowercased()
+        for suffix in suffixes where lower.hasSuffix(suffix) && fileName.count > suffix.count {
+            return String(fileName.dropLast(suffix.count))
+        }
+        return fileName
+    }
+
+    private static func friendlyFormatLabel(format: String, filter: String) -> String {
+        let lowerFmt = format.lowercased()
+        let lowerFlt = filter.lowercased()
+        if lowerFmt.contains("zip") {
+            return lowerFmt.contains("7-zip") || lowerFmt.contains("7zip") ? "7-Zip" : "ZIP"
+        }
+        if lowerFmt.contains("tar") || lowerFmt.contains("pax") || lowerFmt.contains("ustar") {
+            switch lowerFlt {
+            case "gzip": return "TAR.GZ"
+            case "bzip2": return "TAR.BZ2"
+            case "xz": return "TAR.XZ"
+            case "lzma": return "TAR.LZMA"
+            default: return "TAR"
+            }
+        }
+        return format
+    }
+}

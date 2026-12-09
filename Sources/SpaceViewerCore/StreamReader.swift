@@ -44,6 +44,25 @@ public enum StreamReader {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
 
+        return try readHeadLines(
+            totalFileSize: total,
+            maxLines: maxLines,
+            maxTotalBytes: maxTotalBytes,
+            maxLineBytes: maxLineBytes
+        ) { count in
+            try handle.read(upToCount: count) ?? Data()
+        }
+    }
+
+    /// Streams non-empty lines from an arbitrary byte source (e.g. a file handle or compressed stream),
+    /// bounded by `maxLines`, `maxTotalBytes`, and `maxLineBytes`.
+    public static func readHeadLines(
+        totalFileSize: UInt64,
+        maxLines: Int,
+        maxTotalBytes: Int,
+        maxLineBytes: Int,
+        readChunk: (_ maxCount: Int) throws -> Data
+    ) throws -> HeadLinesResult {
         let lineLimit = max(1, maxLines)
         let totalByteLimit = max(1, maxTotalBytes)
         let perLineLimit = max(256, maxLineBytes)
@@ -114,7 +133,7 @@ public enum StreamReader {
         }
 
         // Strip leading UTF-8 BOM if present
-        let bomProbe = try handle.read(upToCount: min(3, totalByteLimit)) ?? Data()
+        let bomProbe = try readChunk(min(3, totalByteLimit))
         if bomProbe.isEmpty {
             reachedEOF = true
         } else if bomProbe.count == 3 && bomProbe[0] == 0xEF && bomProbe[1] == 0xBB && bomProbe[2] == 0xBF {
@@ -127,7 +146,8 @@ public enum StreamReader {
         while !reachedEOF && !stoppedByLineLimit && bytesRead < totalByteLimit && lines.count < lineLimit {
             let remaining = totalByteLimit - bytesRead
             let toRead = min(chunkSize, remaining)
-            guard let chunk = try handle.read(upToCount: toRead), !chunk.isEmpty else {
+            let chunk = try readChunk(toRead)
+            if chunk.isEmpty {
                 reachedEOF = true
                 break
             }
@@ -136,7 +156,7 @@ public enum StreamReader {
 
         var hasMoreData = hasLeftoverInChunk
         if !hasMoreData && !reachedEOF {
-            if let probe = try? handle.read(upToCount: 1), !probe.isEmpty {
+            if let probe = try? readChunk(1), !probe.isEmpty {
                 hasMoreData = true
             } else {
                 reachedEOF = true
@@ -153,7 +173,7 @@ public enum StreamReader {
 
         return HeadLinesResult(
             lines: lines,
-            totalFileSize: max(total, UInt64(bytesRead)),
+            totalFileSize: max(totalFileSize, UInt64(bytesRead)),
             bytesRead: bytesRead,
             stoppedByLineLimit: stoppedByLineLimit,
             stoppedBySizeLimit: stoppedBySizeLimit,

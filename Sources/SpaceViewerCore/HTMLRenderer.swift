@@ -151,6 +151,145 @@ public enum HTMLRenderer {
         return wrapMarkdownHTML(title: data.fileName, body: body)
     }
 
+    public static func renderArchive(
+        _ data: ArchivePreviewData
+    ) -> String {
+        var body = String()
+        body.reserveCapacity(max(2048, (data.fileCount + data.folderCount) * 220))
+
+        if data.isHeaderEncrypted {
+            body.append(
+                """
+                <div class="empty">
+                    <div>已加密压缩包</div>
+                    <div class="sub">文件目录已加密，无法预览</div>
+                </div>
+                """
+            )
+        } else if data.isEmpty {
+            if data.filteredNoiseCount > 0 {
+                body.append(
+                    """
+                    <div class="empty">
+                        <div>空压缩包</div>
+                        <div class="sub">仅包含系统隐藏文件（已过滤 \(data.filteredNoiseCount) 项）</div>
+                    </div>
+                    """
+                )
+            } else {
+                body.append("<div class=\"empty\">空压缩包</div>")
+            }
+        } else {
+            let totalVisible = data.fileCount + data.folderCount
+            let autoOpenDepth: Int
+            if totalVisible <= 120 {
+                autoOpenDepth = Int.max
+            } else if data.nodes.count == 1 && data.nodes[0].isDirectory {
+                autoOpenDepth = 2
+            } else {
+                autoOpenDepth = 1
+            }
+
+            body.append("<main class=\"archive\"><div class=\"tree\" role=\"tree\">")
+            for node in data.nodes {
+                appendArchiveNode(node, depth: 0, autoOpenDepth: autoOpenDepth, to: &body)
+            }
+            body.append("</div>")
+
+            var notes: [String] = []
+            if let filter = data.singleStreamFilter {
+                notes.append("单文件压缩流（\(filter) · 压缩后 \(HTMLUtil.formatByteSize(data.totalArchiveSize))）")
+            } else if data.stoppedByEntryLimit {
+                notes.append("已预览前 \(totalVisible) 项（达到条目上限 · 压缩包共 \(HTMLUtil.formatByteSize(data.totalArchiveSize))）")
+            } else if data.stoppedByScanBudget {
+                let scanned = HTMLUtil.formatByteSize(UInt64(max(0, data.bytesScanned)))
+                notes.append("仅扫描前 \(scanned) 压缩流（压缩包共 \(HTMLUtil.formatByteSize(data.totalArchiveSize))）")
+            }
+
+            if data.allEntriesEncrypted {
+                notes.append("已加密压缩包")
+            } else if data.encryptedFileCount > 0 {
+                notes.append("含 \(data.encryptedFileCount) 个加密文件（已置灰）")
+            }
+
+            if !notes.isEmpty {
+                let combined = notes.joined(separator: " · ")
+                body.append("<footer class=\"footnote\">\(HTMLUtil.escape(combined))</footer>")
+            }
+
+            body.append("</main>")
+        }
+
+        return wrapArchiveHTML(title: data.fileName, body: body)
+    }
+
+    private static let archiveChevronSVG =
+        "<svg class=\"caret-svg\" width=\"8\" height=\"8\" viewBox=\"0 0 8 8\" fill=\"none\" aria-hidden=\"true\"><path d=\"M2.5 1.5L5.5 4L2.5 6.5\" stroke=\"currentColor\" stroke-width=\"1.35\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"
+
+    private static let archiveFolderSVG =
+        "<svg class=\"icon icon-folder\" width=\"15\" height=\"15\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\"><path d=\"M1.75 4.25C1.75 3.42 2.42 2.75 3.25 2.75H6.15C6.53 2.75 6.89 2.9 7.16 3.17L8.09 4.1C8.23 4.24 8.42 4.32 8.62 4.32H12.75C13.58 4.32 14.25 4.99 14.25 5.82V11.75C14.25 12.58 13.58 13.25 12.75 13.25H3.25C2.42 13.25 1.75 12.58 1.75 11.75V4.25Z\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/></svg>"
+
+    private static let archiveFileSVG =
+        "<svg class=\"icon icon-file\" width=\"15\" height=\"15\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\"><path d=\"M3.75 2.75C3.75 2.2 4.2 1.75 4.75 1.75H9.1C9.37 1.75 9.62 1.86 9.81 2.04L12.46 4.69C12.64 4.88 12.75 5.13 12.75 5.4V13.25C12.75 13.8 12.3 14.25 11.75 14.25H4.75C4.2 14.25 3.75 13.8 3.75 13.25V2.75Z\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/><path d=\"M9.25 1.9V4.75C9.25 5.03 9.47 5.25 9.75 5.25H12.6\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"
+
+    private static func appendArchiveNode(
+        _ node: ArchiveTreeNode,
+        depth: Int,
+        autoOpenDepth: Int,
+        to html: inout String
+    ) {
+        let encryptedClass = node.isEncrypted ? " is-encrypted" : ""
+        let escapedName = HTMLUtil.escape(node.name)
+
+        switch node.kind {
+        case .directory:
+            if node.children.isEmpty {
+                html.append("<div class=\"row row-folder-empty\(encryptedClass)\" role=\"treeitem\">")
+                html.append("<span class=\"caret-spacer\" aria-hidden=\"true\"></span>")
+                html.append(archiveFolderSVG)
+                html.append("<span class=\"name\">\(escapedName)</span>")
+                html.append("</div>")
+            } else {
+                let openAttr = depth < autoOpenDepth ? " open" : ""
+                html.append("<details class=\"folder\(encryptedClass)\"\(openAttr)>")
+                html.append("<summary class=\"row row-folder\(encryptedClass)\" role=\"treeitem\">")
+                html.append("<span class=\"caret\">\(archiveChevronSVG)</span>")
+                html.append(archiveFolderSVG)
+                html.append("<span class=\"name\">\(escapedName)</span>")
+                html.append("</summary>")
+                html.append("<div class=\"children\" role=\"group\">")
+                for child in node.children {
+                    appendArchiveNode(child, depth: depth + 1, autoOpenDepth: autoOpenDepth, to: &html)
+                }
+                html.append("</div></details>")
+            }
+
+        case .file:
+            html.append("<div class=\"row row-file\(encryptedClass)\" role=\"treeitem\">")
+            html.append("<span class=\"caret-spacer\" aria-hidden=\"true\"></span>")
+            html.append(archiveFileSVG)
+            html.append("<span class=\"name\">\(escapedName)</span>")
+            if let size = node.size {
+                html.append("<span class=\"size\">\(HTMLUtil.escape(HTMLUtil.formatByteSize(size)))</span>")
+            }
+            html.append("</div>")
+
+        case .symlink(let target):
+            html.append("<div class=\"row row-file row-symlink\(encryptedClass)\" role=\"treeitem\">")
+            html.append("<span class=\"caret-spacer\" aria-hidden=\"true\"></span>")
+            html.append(archiveFileSVG)
+            html.append("<span class=\"name\">\(escapedName)")
+            if let target, !target.isEmpty {
+                html.append("<span class=\"symlink-target\"> → \(HTMLUtil.escape(target))</span>")
+            }
+            html.append("</span>")
+            if let size = node.size, size > 0 {
+                html.append("<span class=\"size\">\(HTMLUtil.escape(HTMLUtil.formatByteSize(size)))</span>")
+            }
+            html.append("</div>")
+        }
+    }
+
     public static func renderError(fileName: String, message: String) -> String {
         let body = """
         <div class="empty">
@@ -707,6 +846,168 @@ public enum HTMLRenderer {
             text-align: center;
             font-size: 13px;
             color: var(--muted);
+        }
+        </style>
+        </head>
+        <body>
+        \(body)
+        </body>
+        </html>
+        """
+    }
+
+    private static func wrapArchiveHTML(title: String, body: String) -> String {
+        """
+        <!doctype html>
+        <html lang="zh-CN">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>\(HTMLUtil.escape(title))</title>
+        <style>
+        :root {
+            color-scheme: light dark;
+            --bg: #ffffff;
+            --fg: #1d1d1f;
+            --fg-secondary: #424245;
+            --muted: #86868b;
+            --hairline: rgba(0, 0, 0, 0.08);
+            --surface: rgba(0, 0, 0, 0.032);
+        }
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --bg: #1e1e1e;
+                --fg: #f5f5f7;
+                --fg-secondary: #d2d2d7;
+                --muted: #8e8e93;
+                --hairline: rgba(255, 255, 255, 0.11);
+                --surface: rgba(255, 255, 255, 0.05);
+            }
+        }
+        * { box-sizing: border-box; }
+        html, body {
+            margin: 0;
+            padding: 0;
+            background: var(--bg);
+            color: var(--fg);
+            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", sans-serif;
+            font-size: 13px;
+            line-height: 1.45;
+            -webkit-font-smoothing: antialiased;
+        }
+        .archive {
+            max-width: 960px;
+            margin: 0 auto;
+            padding: 16px 20px 24px;
+        }
+        .tree {
+            display: block;
+        }
+        .folder {
+            margin: 0;
+            padding: 0;
+        }
+        .folder > summary {
+            list-style: none;
+            cursor: pointer;
+            user-select: none;
+        }
+        .folder > summary::-webkit-details-marker {
+            display: none;
+        }
+        .row {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            min-height: 26px;
+            padding: 3.5px 8px;
+            border-radius: 5px;
+            color: var(--fg);
+        }
+        .row:hover {
+            background: var(--surface);
+        }
+        .caret {
+            width: 12px;
+            height: 12px;
+            flex: 0 0 12px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            color: var(--muted);
+            transition: transform 120ms ease;
+        }
+        .folder[open] > summary .caret {
+            transform: rotate(90deg);
+        }
+        .caret-spacer {
+            width: 12px;
+            height: 12px;
+            flex: 0 0 12px;
+        }
+        .icon {
+            width: 15px;
+            height: 15px;
+            flex: 0 0 15px;
+        }
+        .icon-folder {
+            color: var(--fg-secondary);
+        }
+        .icon-file {
+            color: var(--muted);
+        }
+        .name {
+            flex: 1 1 auto;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .row-folder > .name,
+        .row-folder-empty > .name {
+            font-weight: 500;
+        }
+        .symlink-target {
+            color: var(--muted);
+            font-weight: 400;
+        }
+        .size {
+            flex: 0 0 auto;
+            margin-left: 16px;
+            font-size: 12px;
+            font-variant-numeric: tabular-nums;
+            color: var(--muted);
+            white-space: nowrap;
+        }
+        .children {
+            margin-left: 14px;
+            padding-left: 10px;
+            border-left: 1px solid var(--hairline);
+        }
+        .row.is-encrypted,
+        .row.is-encrypted .icon,
+        .row.is-encrypted .name,
+        .row.is-encrypted .size,
+        .row.is-encrypted .symlink-target {
+            color: var(--muted);
+        }
+        .footnote {
+            margin-top: 18px;
+            padding-top: 12px;
+            border-top: 1px solid var(--hairline);
+            font-size: 12px;
+            color: var(--muted);
+        }
+        .empty {
+            padding: 56px 24px;
+            text-align: center;
+            font-size: 13px;
+            color: var(--muted);
+        }
+        .empty .sub {
+            margin-top: 6px;
+            font-size: 12px;
+            opacity: 0.85;
         }
         </style>
         </head>

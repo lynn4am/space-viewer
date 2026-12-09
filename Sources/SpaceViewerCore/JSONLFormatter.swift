@@ -31,7 +31,14 @@ public enum JSONLFormatter {
             maxTotalBytes: config.maxSizeBytes,
             maxLineBytes: config.maxLineBytes
         )
+        return format(head: head, fileName: url.lastPathComponent, config: config)
+    }
 
+    public static func format(
+        head: HeadLinesResult,
+        fileName: String,
+        config: EffectivePreviewConfig
+    ) -> JSONLPreviewData {
         var records: [FormattedJSONLine] = []
         records.reserveCapacity(head.lines.count)
         var invalidCount = 0
@@ -70,7 +77,7 @@ public enum JSONLFormatter {
         }
 
         return JSONLPreviewData(
-            fileName: url.lastPathComponent,
+            fileName: fileName,
             records: records,
             bytesRead: head.bytesRead,
             totalFileSize: head.totalFileSize,
