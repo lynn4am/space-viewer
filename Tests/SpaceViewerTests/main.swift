@@ -532,6 +532,72 @@ func testArchiveReaderWindowsGBKAndEncryptedZip() throws {
     try assertTrue(hdrHTML.contains("Directory listing is encrypted and cannot be previewed"), "header-encrypted archive should show clean notice")
 }
 
+func testArchiveHTMLDeduplicatesSVGSymbols() throws {
+    func countOccurrences(of needle: String, in haystack: String) -> Int {
+        haystack.components(separatedBy: needle).count - 1
+    }
+
+    let tree = ArchivePreviewData(
+        fileName: "bundle.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 8192,
+        nodes: [
+            ArchiveTreeNode(
+                name: "src",
+                kind: .directory,
+                children: [
+                    ArchiveTreeNode(name: "main.swift", kind: .file, size: 1024),
+                    ArchiveTreeNode(name: "secret.key", kind: .file, size: 256, isEncrypted: true),
+                    ArchiveTreeNode(name: "latest", kind: .symlink(target: "main.swift"), size: 10)
+                ]
+            ),
+            ArchiveTreeNode(name: "empty_dir", kind: .directory),
+            ArchiveTreeNode(name: "README.md", kind: .file, size: 512)
+        ],
+        fileCount: 4,
+        folderCount: 2,
+        encryptedFileCount: 1,
+        allEntriesEncrypted: false,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 8192,
+        singleStreamFilter: nil
+    )
+
+    let html = HTMLRenderer.renderArchive(tree)
+    try assertTrue(html.contains("<svg aria-hidden=\"true\" style=\"display:none\"><defs>"), "should emit hidden SVG symbol sprite")
+    try assertEqual(countOccurrences(of: "<symbol id=\"sv-icon-chevron\"", in: html), 1, "chevron symbol should be defined once")
+    try assertEqual(countOccurrences(of: "<symbol id=\"sv-icon-folder\"", in: html), 1, "folder symbol should be defined once")
+    try assertEqual(countOccurrences(of: "<symbol id=\"sv-icon-file\"", in: html), 1, "file symbol should be defined once")
+
+    try assertEqual(countOccurrences(of: "<use href=\"#sv-icon-chevron\"/>", in: html), 1, "non-empty folder should reference chevron symbol once")
+    try assertEqual(countOccurrences(of: "<use href=\"#sv-icon-folder\"/>", in: html), 2, "each folder row should reference folder symbol")
+    try assertEqual(countOccurrences(of: "<use href=\"#sv-icon-file\"/>", in: html), 4, "each file and symlink row should reference file symbol")
+    try assertEqual(countOccurrences(of: "<path d=", in: html), 4, "SVG paths should only appear in the shared symbol definitions")
+
+    let emptyArchive = ArchivePreviewData(
+        fileName: "empty.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 22,
+        nodes: [],
+        fileCount: 0,
+        folderCount: 0,
+        encryptedFileCount: 0,
+        allEntriesEncrypted: false,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 22,
+        singleStreamFilter: nil
+    )
+    let emptyHTML = HTMLRenderer.renderArchive(emptyArchive)
+    try assertEqual(countOccurrences(of: "<symbol id=\"sv-icon-chevron\"", in: emptyHTML), 1, "empty archive should include shared sprite once")
+    try assertEqual(countOccurrences(of: "<use href=\"#sv-icon-", in: emptyHTML), 0, "empty archive should emit no icon <use> references")
+}
+
 func testArchiveReaderBoundedLimitsAndStreamBudget() throws {
     let tempDir = try makeTempDir()
     defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -975,6 +1041,7 @@ let cases: [(String, () throws -> Void)] = [
     ("testArchiveTreeBuilderSortingNoiseAndEncryptionPropagation", testArchiveTreeBuilderSortingNoiseAndEncryptionPropagation),
     ("testArchiveReaderZipTarTarGzAnd7zRealArchives", testArchiveReaderZipTarTarGzAnd7zRealArchives),
     ("testArchiveReaderWindowsGBKAndEncryptedZip", testArchiveReaderWindowsGBKAndEncryptedZip),
+    ("testArchiveHTMLDeduplicatesSVGSymbols", testArchiveHTMLDeduplicatesSVGSymbols),
     ("testArchiveReaderBoundedLimitsAndStreamBudget", testArchiveReaderBoundedLimitsAndStreamBudget),
     ("testArchiveReaderSingleCompressedStreamsAndEdgeCases", testArchiveReaderSingleCompressedStreamsAndEdgeCases),
     ("testCSVParserQuotesGBKAndLimits", testCSVParserQuotesGBKAndLimits),

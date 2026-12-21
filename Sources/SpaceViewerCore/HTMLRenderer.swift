@@ -167,7 +167,7 @@ public enum HTMLRenderer {
         _ data: ArchivePreviewData
     ) -> String {
         var body = String()
-        body.reserveCapacity(max(2048, (data.fileCount + data.folderCount) * 220))
+        body.reserveCapacity(max(2048, (data.fileCount + data.folderCount) * 320))
 
         if data.isHeaderEncrypted {
             body.append(
@@ -230,13 +230,13 @@ public enum HTMLRenderer {
     }
 
     private static let archiveChevronSVG =
-        "<svg class=\"caret-svg\" width=\"8\" height=\"8\" viewBox=\"0 0 8 8\" fill=\"none\" aria-hidden=\"true\"><path d=\"M2.5 1.5L5.5 4L2.5 6.5\" stroke=\"currentColor\" stroke-width=\"1.35\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"
+        "<svg class=\"caret-svg\" width=\"8\" height=\"8\" aria-hidden=\"true\"><use href=\"#sv-icon-chevron\"/></svg>"
 
     private static let archiveFolderSVG =
-        "<svg class=\"icon icon-folder\" width=\"14\" height=\"14\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\"><path d=\"M1.75 4.25C1.75 3.42 2.42 2.75 3.25 2.75H6.15C6.53 2.75 6.89 2.9 7.16 3.17L8.09 4.1C8.23 4.24 8.42 4.32 8.62 4.32H12.75C13.58 4.32 14.25 4.99 14.25 5.82V11.75C14.25 12.58 13.58 13.25 12.75 13.25H3.25C2.42 13.25 1.75 12.58 1.75 11.75V4.25Z\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/></svg>"
+        "<svg class=\"icon icon-folder\" width=\"14\" height=\"14\" aria-hidden=\"true\"><use href=\"#sv-icon-folder\"/></svg>"
 
     private static let archiveFileSVG =
-        "<svg class=\"icon icon-file\" width=\"14\" height=\"14\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\"><path d=\"M3.75 2.75C3.75 2.2 4.2 1.75 4.75 1.75H9.1C9.37 1.75 9.62 1.86 9.81 2.04L12.46 4.69C12.64 4.88 12.75 5.13 12.75 5.4V13.25C12.75 13.8 12.3 14.25 11.75 14.25H4.75C4.2 14.25 3.75 13.8 3.75 13.25V2.75Z\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/><path d=\"M9.25 1.9V4.75C9.25 5.03 9.47 5.25 9.75 5.25H12.6\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"
+        "<svg class=\"icon icon-file\" width=\"14\" height=\"14\" aria-hidden=\"true\"><use href=\"#sv-icon-file\"/></svg>"
 
     private static func appendArchiveNode(
         _ node: ArchiveTreeNode,
@@ -1096,6 +1096,7 @@ public enum HTMLRenderer {
         </style>
         </head>
         <body>
+        <svg aria-hidden="true" style="display:none"><defs><symbol id="sv-icon-chevron" viewBox="0 0 8 8" fill="none"><path d="M2.5 1.5L5.5 4L2.5 6.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></symbol><symbol id="sv-icon-folder" viewBox="0 0 16 16" fill="none"><path d="M1.75 4.25C1.75 3.42 2.42 2.75 3.25 2.75H6.15C6.53 2.75 6.89 2.9 7.16 3.17L8.09 4.1C8.23 4.24 8.42 4.32 8.62 4.32H12.75C13.58 4.32 14.25 4.99 14.25 5.82V11.75C14.25 12.58 13.58 13.25 12.75 13.25H3.25C2.42 13.25 1.75 12.58 1.75 11.75V4.25Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></symbol><symbol id="sv-icon-file" viewBox="0 0 16 16" fill="none"><path d="M3.75 2.75C3.75 2.2 4.2 1.75 4.75 1.75H9.1C9.37 1.75 9.62 1.86 9.81 2.04L12.46 4.69C12.64 4.88 12.75 5.13 12.75 5.4V13.25C12.75 13.8 12.3 14.25 11.75 14.25H4.75C4.2 14.25 3.75 13.8 3.75 13.25V2.75Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M9.25 1.9V4.75C9.25 5.03 9.47 5.25 9.75 5.25H12.6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></symbol></defs></svg>
         \(body)
         </body>
         </html>
