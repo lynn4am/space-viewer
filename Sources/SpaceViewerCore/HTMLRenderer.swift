@@ -385,6 +385,26 @@ public enum HTMLRenderer {
         return wrapHTML(title: fileName, fontSize: SpaceViewerConstants.defaultFontSize, body: body)
     }
 
+    private static let baseColorTokensCSS = """
+    :root {
+        color-scheme: light dark;
+        --bg: #ffffff;
+        --fg: #111111;
+        --fg-secondary: #3a3a3c;
+        --muted: #6e6e73;
+        --hairline: rgba(0, 0, 0, 0.09);
+    }
+    @media (prefers-color-scheme: dark) {
+        :root {
+            --bg: #1e1e1e;
+            --fg: #f5f5f7;
+            --fg-secondary: #d2d2d7;
+            --muted: #98989d;
+            --hairline: rgba(255, 255, 255, 0.12);
+        }
+    }
+    """
+
     private static func wrapHTML(title: String, fontSize: Int, body: String) -> String {
         let codeFontSize = max(11, fontSize - 1)
         return """
@@ -395,21 +415,7 @@ public enum HTMLRenderer {
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>\(HTMLUtil.escape(title))</title>
         <style>
-        :root {
-            color-scheme: light dark;
-            --bg: #ffffff;
-            --fg: #111111;
-            --muted: #86868b;
-            --hairline: rgba(0, 0, 0, 0.09);
-        }
-        @media (prefers-color-scheme: dark) {
-            :root {
-                --bg: #1e1e1e;
-                --fg: #f5f5f7;
-                --muted: #8e8e93;
-                --hairline: rgba(255, 255, 255, 0.12);
-            }
-        }
+        \(baseColorTokensCSS)
         * { box-sizing: border-box; }
         html, body {
             margin: 0;
@@ -460,7 +466,6 @@ public enum HTMLRenderer {
         .empty .sub {
             margin-top: 6px;
             font-size: 11.5px;
-            opacity: 0.85;
         }
         </style>
         </head>
@@ -480,13 +485,8 @@ public enum HTMLRenderer {
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>\(HTMLUtil.escape(title))</title>
         <style>
+        \(baseColorTokensCSS)
         :root {
-            color-scheme: light dark;
-            --bg: #ffffff;
-            --fg: #111111;
-            --fg-secondary: #3a3a3c;
-            --muted: #86868b;
-            --hairline: rgba(0, 0, 0, 0.09);
             --hairline-strong: rgba(0, 0, 0, 0.16);
             --surface: rgba(0, 0, 0, 0.025);
             --surface-strong: rgba(0, 0, 0, 0.052);
@@ -495,11 +495,6 @@ public enum HTMLRenderer {
         }
         @media (prefers-color-scheme: dark) {
             :root {
-                --bg: #1e1e1e;
-                --fg: #f5f5f7;
-                --fg-secondary: #d2d2d7;
-                --muted: #8e8e93;
-                --hairline: rgba(255, 255, 255, 0.12);
                 --hairline-strong: rgba(255, 255, 255, 0.22);
                 --surface: rgba(255, 255, 255, 0.04);
                 --surface-strong: rgba(255, 255, 255, 0.08);
@@ -951,22 +946,12 @@ public enum HTMLRenderer {
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>\(HTMLUtil.escape(title))</title>
         <style>
+        \(baseColorTokensCSS)
         :root {
-            color-scheme: light dark;
-            --bg: #ffffff;
-            --fg: #111111;
-            --fg-secondary: #3a3a3c;
-            --muted: #86868b;
-            --hairline: rgba(0, 0, 0, 0.09);
             --surface: rgba(0, 0, 0, 0.032);
         }
         @media (prefers-color-scheme: dark) {
             :root {
-                --bg: #1e1e1e;
-                --fg: #f5f5f7;
-                --fg-secondary: #d2d2d7;
-                --muted: #8e8e93;
-                --hairline: rgba(255, 255, 255, 0.12);
                 --surface: rgba(255, 255, 255, 0.05);
             }
         }
@@ -1091,7 +1076,6 @@ public enum HTMLRenderer {
         .empty .sub {
             margin-top: 6px;
             font-size: 11.5px;
-            opacity: 0.85;
         }
         </style>
         </head>
@@ -1112,21 +1096,13 @@ public enum HTMLRenderer {
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>\(HTMLUtil.escape(title))</title>
         <style>
+        \(baseColorTokensCSS)
         :root {
-            color-scheme: light dark;
-            --bg: #ffffff;
-            --fg: #111111;
-            --fg-secondary: #3a3a3c;
-            --muted: #86868b;
             --grid: #e2e2e2;
             --surface: rgba(0, 0, 0, 0.03);
         }
         @media (prefers-color-scheme: dark) {
             :root {
-                --bg: #1e1e1e;
-                --fg: #f5f5f7;
-                --fg-secondary: #d2d2d7;
-                --muted: #8e8e93;
                 --grid: rgba(255, 255, 255, 0.14);
                 --surface: rgba(255, 255, 255, 0.05);
             }
@@ -1222,7 +1198,6 @@ public enum HTMLRenderer {
         .empty .sub {
             margin-top: 6px;
             font-size: 12px;
-            opacity: 0.85;
         }
         </style>
         </head>

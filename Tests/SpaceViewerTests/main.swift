@@ -960,6 +960,54 @@ func testPreviewSizeEstimatorContentHuggingAndBounds() throws {
     try assertEqual(csvSize.height, 880.0, "50-row CSV should open tall")
 }
 
+func testAccessibleColorTokensAcrossAllWrappers() throws {
+    let config = SpaceViewerConfig.default.effective()
+
+    let jsonlData = JSONLFormatter.format(
+        head: HeadLinesResult(lines: [], totalFileSize: 0, bytesRead: 0, stoppedByLineLimit: false, stoppedBySizeLimit: false, hasMoreData: false),
+        fileName: "empty.jsonl",
+        config: config
+    )
+    let markdownData = MarkdownFormatter.render(markdown: "# Title\n", fileName: "demo.md")
+    let archiveData = ArchivePreviewData(
+        fileName: "empty.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 0,
+        nodes: [],
+        fileCount: 0,
+        folderCount: 0,
+        encryptedFileCount: 0,
+        allEntriesEncrypted: false,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 1,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 0,
+        singleStreamFilter: nil
+    )
+    let csvData = CSVParser.parse(
+        head: HeadBytesResult(data: Data(), totalFileSize: 0, bytesRead: 0, truncatedBySizeLimit: false),
+        fileName: "empty.csv.zip",
+        config: config
+    )
+
+    let renders: [(String, String)] = [
+        ("JSONL", HTMLRenderer.renderJSONL(jsonlData, config: config)),
+        ("Markdown", HTMLRenderer.renderMarkdown(markdownData, config: config)),
+        ("Archive", HTMLRenderer.renderArchive(archiveData)),
+        ("CSV", HTMLRenderer.renderCSV(csvData, config: config)),
+        ("Error", HTMLRenderer.renderError(fileName: "broken.zip", message: "Unable to read archive"))
+    ]
+
+    for (name, html) in renders {
+        try assertTrue(html.contains("--muted: #6e6e73;"), "\(name) should use WCAG AA light-mode --muted token")
+        try assertTrue(html.contains("--muted: #98989d;"), "\(name) should use WCAG AA dark-mode --muted token")
+        try assertTrue(!html.contains("#86868b"), "\(name) should not contain legacy low-contrast light --muted color")
+        try assertTrue(!html.contains("#8e8e93"), "\(name) should not contain legacy low-contrast dark --muted color")
+        try assertTrue(!html.contains("opacity: 0.85"), "\(name) should not dim .empty .sub with opacity: 0.85")
+    }
+}
+
 let cases: [(String, () throws -> Void)] = [
     ("testConfigPartialAndFlexibleMaxSizeDecoding", testConfigPartialAndFlexibleMaxSizeDecoding),
     ("testConfigRoundTripSaveLoad", testConfigRoundTripSaveLoad),
@@ -979,7 +1027,8 @@ let cases: [(String, () throws -> Void)] = [
     ("testArchiveReaderSingleCompressedStreamsAndEdgeCases", testArchiveReaderSingleCompressedStreamsAndEdgeCases),
     ("testCSVParserQuotesGBKAndLimits", testCSVParserQuotesGBKAndLimits),
     ("testArchiveSingleFileJSONLZipAndCSVZip", testArchiveSingleFileJSONLZipAndCSVZip),
-    ("testPreviewSizeEstimatorContentHuggingAndBounds", testPreviewSizeEstimatorContentHuggingAndBounds)
+    ("testPreviewSizeEstimatorContentHuggingAndBounds", testPreviewSizeEstimatorContentHuggingAndBounds),
+    ("testAccessibleColorTokensAcrossAllWrappers", testAccessibleColorTokensAcrossAllWrappers)
 ]
 
 var failed = 0
