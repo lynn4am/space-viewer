@@ -706,6 +706,104 @@ func testCSVParserQuotesGBKAndLimits() throws {
     try assertEqual(gbkParsed.rows[0].map(\CSVCell.displayText), ["18", "陈琴", "整数智能"])
     let gbkHTML = HTMLRenderer.renderCSV(gbkParsed, config: config)
     try assertTrue(gbkHTML.contains("GB18030/GBK"), "should show encoding in footnote when non-UTF-8")
+
+    // UTF-8 BOM with truncated multi-byte UTF-8 tail (zero-copy slice + trimIncompleteUTF8Tail + tail row drop)
+    var bomTruncatedData = Data([0xEF, 0xBB, 0xBF])
+    bomTruncatedData.append(Data("列1,列2\n甲,完整\n乙,".utf8))
+    // Append first 2 bytes of 3-byte UTF-8 character '中' (0xE4 0xB8 0xAD)
+    bomTruncatedData.append(contentsOf: [0xE4, 0xB8])
+    let bomTruncatedHead = HeadBytesResult(
+        data: bomTruncatedData,
+        totalFileSize: 4096,
+        bytesRead: bomTruncatedData.count,
+        truncatedBySizeLimit: true
+    )
+    let bomTruncatedParsed = CSVParser.parse(
+        head: bomTruncatedHead,
+        fileName: "bom_truncated.csv",
+        config: SpaceViewerConfig(maxLines: 10, maxSizeKB: 64).effective()
+    )
+    try assertEqual(bomTruncatedParsed.encodingName, "UTF-8")
+    try assertEqual(bomTruncatedParsed.headers?.map(\CSVCell.displayText), ["列1", "列2"])
+    try assertEqual(bomTruncatedParsed.rows.count, 1, "incomplete trailing row after BOM slice trim should be dropped")
+    try assertEqual(bomTruncatedParsed.rows[0].map(\CSVCell.displayText), ["甲", "完整"])
+    try assertTrue(bomTruncatedParsed.stoppedBySizeLimit, "should report size-limit truncation")
+
+    // CRLF newlines, escaped quotes, trailing CR, and exact maxRows boundary
+    let crlfCSV = "id,note\r\n1,\"say \"\"hi\"\"\r\nline2\"\r\n2,tail\r"
+    let crlfHead = HeadBytesResult(
+        data: Data(crlfCSV.utf8),
+        totalFileSize: UInt64(crlfCSV.utf8.count),
+        bytesRead: crlfCSV.utf8.count,
+        truncatedBySizeLimit: false
+    )
+    let exactTwoConfig = SpaceViewerConfig(maxLines: 2, maxSizeKB: 64).effective()
+    let crlfParsed = CSVParser.parse(head: crlfHead, fileName: "crlf.csv", config: exactTwoConfig)
+    try assertEqual(crlfParsed.headers?.map(\CSVCell.displayText), ["id", "note"])
+    try assertEqual(crlfParsed.rows.count, 2)
+    try assertEqual(crlfParsed.rows[0][1].displayText, "say \"hi\"\r\nline2")
+    try assertEqual(crlfParsed.rows[1].map(\CSVCell.displayText), ["2", "tail"])
+    try assertTrue(!crlfParsed.stoppedByLineLimit, "exact maxRows ending with trailing CR should not set stoppedByLineLimit")
+
+    let exactNoTrailingNewlineCSV = "id,note\r\n1,one\r\n2,two"
+    let exactNoNLHead = HeadBytesResult(
+        data: Data(exactNoTrailingNewlineCSV.utf8),
+        totalFileSize: UInt64(exactNoTrailingNewlineCSV.utf8.count),
+        bytesRead: exactNoTrailingNewlineCSV.utf8.count,
+        truncatedBySizeLimit: false
+    )
+    let exactNoNLParsed = CSVParser.parse(head: exactNoNLHead, fileName: "exact.csv", config: exactTwoConfig)
+    try assertEqual(exactNoNLParsed.rows.count, 2)
+    try assertTrue(!exactNoNLParsed.stoppedByLineLimit, "exact maxRows without trailing newline should not set stoppedByLineLimit")
+
+    // Multi-byte CJK + emoji grapheme-safe cell truncation
+    let emojiCell = String(repeating: "👨‍👩‍👧‍👦中", count: 15) // 30 Characters
+    let unicodeCSV = "k,v\n1,\(emojiCell)\n"
+    let unicodeHead = HeadBytesResult(
+        data: Data(unicodeCSV.utf8),
+        totalFileSize: UInt64(unicodeCSV.utf8.count),
+        bytesRead: unicodeCSV.utf8.count,
+        truncatedBySizeLimit: false
+    )
+    let unicodeParsed = CSVParser.parse(
+        head: unicodeHead,
+        fileName: "unicode.csv",
+        config: exactTwoConfig,
+        maxCellChars: 20
+    )
+    try assertEqual(unicodeParsed.rows.count, 1)
+    try assertTrue(unicodeParsed.rows[0][1].isTruncated, "30-character CJK/emoji cell should truncate at 20 characters")
+    try assertEqual(unicodeParsed.rows[0][1].displayText.count, 20)
+    try assertEqual(unicodeParsed.rows[0][1].displayText, String(repeating: "👨‍👩‍👧‍👦中", count: 10))
+    try assertEqual(unicodeParsed.rows[0][1].fullText, emojiCell)
+
+    // Early exit on a large multi-megabyte UTF-8 BOM buffer without scanning trailing rows
+    var largeData = Data([0xEF, 0xBB, 0xBF])
+    largeData.append(Data("c1,c2,c3,c4\r\n".utf8))
+    let rowChunk = Data("alpha,beta,gamma,delta_extra_payload_0123456789abcdef0123456789abcdef\r\n".utf8)
+    let targetBytes = 4 * 1024 * 1024
+    largeData.reserveCapacity(targetBytes + rowChunk.count)
+    while largeData.count < targetBytes {
+        largeData.append(rowChunk)
+    }
+    let largeHead = HeadBytesResult(
+        data: largeData,
+        totalFileSize: UInt64(largeData.count),
+        bytesRead: largeData.count,
+        truncatedBySizeLimit: false
+    )
+    let largeParsed = CSVParser.parse(
+        head: largeHead,
+        fileName: "large.csv",
+        config: SpaceViewerConfig(maxLines: 5, maxSizeKB: 8192).effective(),
+        maxColumns: 3
+    )
+    try assertEqual(largeParsed.encodingName, "UTF-8")
+    try assertEqual(largeParsed.headers?.map(\CSVCell.displayText), ["c1", "c2", "c3"])
+    try assertEqual(largeParsed.rows.count, 5)
+    try assertEqual(largeParsed.displayedColumnCount, 3)
+    try assertEqual(largeParsed.totalDetectedColumns, 4)
+    try assertTrue(largeParsed.stoppedByLineLimit, "large buffer should stop early at max_lines")
 }
 
 func testArchiveSingleFileJSONLZipAndCSVZip() throws {
