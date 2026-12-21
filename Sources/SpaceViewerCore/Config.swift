@@ -56,6 +56,9 @@ public struct SpaceViewerConfig: Codable, Sendable, Equatable {
     public var maxLines: Int
     public var maxSizeKB: Int
 
+    public static let maxLinesRange: ClosedRange<Int> = 1...10_000
+    public static let maxSizeKBRange: ClosedRange<Int> = 4...16_384
+
     public static let `default` = SpaceViewerConfig(
         maxLines: 100,
         maxSizeKB: 512
@@ -94,8 +97,8 @@ public struct SpaceViewerConfig: Codable, Sendable, Equatable {
     }
 
     public func effective() -> EffectivePreviewConfig {
-        let lines = min(max(maxLines, 1), 10_000)
-        let sizeKB = min(max(maxSizeKB, 4), 16_384)
+        let lines = min(max(maxLines, Self.maxLinesRange.lowerBound), Self.maxLinesRange.upperBound)
+        let sizeKB = min(max(maxSizeKB, Self.maxSizeKBRange.lowerBound), Self.maxSizeKBRange.upperBound)
         return EffectivePreviewConfig(
             maxLines: lines,
             maxSizeBytes: sizeKB * 1024,

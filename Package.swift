@@ -15,14 +15,19 @@ let package = Package(
             name: "SpaceViewerCore",
             path: "Sources/SpaceViewerCore"
         ),
-        .executableTarget(
-            name: "SpaceViewerApp",
+        .target(
+            name: "SpaceViewerAppCore",
             dependencies: ["SpaceViewerCore"],
             path: "Sources/SpaceViewerApp"
         ),
         .executableTarget(
+            name: "SpaceViewerApp",
+            dependencies: ["SpaceViewerAppCore"],
+            path: "Sources/SpaceViewerAppMain"
+        ),
+        .executableTarget(
             name: "SpaceViewerTests",
-            dependencies: ["SpaceViewerCore"],
+            dependencies: ["SpaceViewerCore", "SpaceViewerAppCore"],
             path: "Tests/SpaceViewerTests"
         )
     ]

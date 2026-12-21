@@ -53,13 +53,14 @@ Settings are stored in `~/.config/space-viewer/config.json` (synced live with th
 
 ```text
 space-viewer/
-├── Package.swift                                  # SwiftPM targets (SpaceViewerCore, SpaceViewerApp, SpaceViewerTests)
+├── Package.swift                                  # SwiftPM targets (SpaceViewerCore, SpaceViewerAppCore, SpaceViewerApp, SpaceViewerTests)
 ├── Sources/
 │   ├── SpaceViewerCore/                           # Shared extension-safe core (config, streaming reader, JSONL / CSV / Markdown / Archive formatters, dynamic size estimator, HTML renderer)
 │   ├── JSONLPreviewExtension/                     # Sandboxed QLPreviewProvider for .jsonl (.appex)
 │   ├── MarkdownPreviewExtension/                  # Sandboxed QLPreviewProvider for .md (.appex)
 │   ├── ArchivePreviewExtension/                   # Sandboxed QLPreviewProvider for .zip/.7z/.tar* (.appex)
-│   └── SpaceViewerApp/                            # Minimal SwiftUI settings app & pluginkit manager
+│   ├── SpaceViewerApp/                            # Minimal SwiftUI settings app & async pluginkit manager (SpaceViewerAppCore)
+│   └── SpaceViewerAppMain/                        # Host app executable entry point
 ├── Resources/
 │   ├── App/                                       # Host app Info.plist and AppIcon.icns
 │   ├── JSONLPreview/                              # JSONL extension Info.plist and sandbox Entitlements.plist

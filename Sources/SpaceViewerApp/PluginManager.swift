@@ -1,12 +1,12 @@
 import Foundation
 import SpaceViewerCore
 
-enum PreviewExtension: CaseIterable {
+public enum PreviewExtension: CaseIterable, Hashable, Sendable {
     case jsonl
     case markdown
     case archive
 
-    var bundleID: String {
+    public var bundleID: String {
         switch self {
         case .jsonl:
             return SpaceViewerConstants.jsonlExtensionBundleID
@@ -17,7 +17,7 @@ enum PreviewExtension: CaseIterable {
         }
     }
 
-    var embeddedRelativePath: String {
+    public var embeddedRelativePath: String {
         switch self {
         case .jsonl:
             return "Contents/PlugIns/JSONLPreview.appex"
@@ -28,7 +28,7 @@ enum PreviewExtension: CaseIterable {
         }
     }
 
-    var formatLabel: String {
+    public var formatLabel: String {
         switch self {
         case .jsonl:
             return ".jsonl"
@@ -40,22 +40,75 @@ enum PreviewExtension: CaseIterable {
     }
 }
 
-enum PluginElectionState: Equatable {
+public enum PluginElectionState: Equatable, Sendable {
     case enabled
     case disabled
     case undecided
     case notRegistered
 
-    var isEffectivelyEnabled: Bool {
+    public var isEffectivelyEnabled: Bool {
         self == .enabled
     }
 }
 
-enum PluginManager {
+public enum PluginManager {
     private static let lsregisterPath = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    private static let processQueue = DispatchQueue(
+        label: "com.spaceviewer.app.plugin-command",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
 
-    static func queryState(for ext: PreviewExtension) -> PluginElectionState {
-        let output = runCommand("/usr/bin/pluginkit", arguments: ["-m", "-v", "-i", ext.bundleID])
+    public struct CommandResult: Sendable, Equatable {
+        public let exitCode: Int32
+        public let stdout: String
+        public let stderr: String
+
+        public init(exitCode: Int32, stdout: String, stderr: String) {
+            self.exitCode = exitCode
+            self.stdout = stdout
+            self.stderr = stderr
+        }
+    }
+
+    private final class CommandOutputBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stdoutData = Data()
+        private var stderrData = Data()
+        private var exitCode: Int32 = -1
+
+        func setStdout(_ data: Data) {
+            lock.lock()
+            stdoutData = data
+            lock.unlock()
+        }
+
+        func setStderr(_ data: Data) {
+            lock.lock()
+            stderrData = data
+            lock.unlock()
+        }
+
+        func setExitCode(_ code: Int32) {
+            lock.lock()
+            exitCode = code
+            lock.unlock()
+        }
+
+        func makeResult() -> CommandResult {
+            lock.lock()
+            let result = CommandResult(
+                exitCode: exitCode,
+                stdout: String(decoding: stdoutData, as: UTF8.self),
+                stderr: String(decoding: stderrData, as: UTF8.self)
+            )
+            lock.unlock()
+            return result
+        }
+    }
+
+    public static func queryState(for ext: PreviewExtension) async -> PluginElectionState {
+        let output = await runCommand("/usr/bin/pluginkit", arguments: ["-m", "-v", "-i", ext.bundleID])
         for rawLine in output.stdout.components(separatedBy: .newlines) {
             guard rawLine.contains(ext.bundleID) else { continue }
             if rawLine.hasPrefix("+") {
@@ -69,18 +122,18 @@ enum PluginManager {
         return .notRegistered
     }
 
-    static func setEnabled(_ enabled: Bool, for ext: PreviewExtension) -> Result<PluginElectionState, Error> {
+    public static func setEnabled(_ enabled: Bool, for ext: PreviewExtension) async -> Result<PluginElectionState, Error> {
         let appURL = Bundle.main.bundleURL
         if appURL.pathExtension == "app" {
-            _ = runCommand(lsregisterPath, arguments: ["-f", appURL.path])
+            _ = await runCommand(lsregisterPath, arguments: ["-f", appURL.path])
             let extURL = appURL.appendingPathComponent(ext.embeddedRelativePath)
             if FileManager.default.fileExists(atPath: extURL.path) {
-                _ = runCommand("/usr/bin/pluginkit", arguments: ["-a", extURL.path])
+                _ = await runCommand("/usr/bin/pluginkit", arguments: ["-a", extURL.path])
             }
         }
 
         let election = enabled ? "use" : "ignore"
-        let res = runCommand("/usr/bin/pluginkit", arguments: ["-e", election, "-i", ext.bundleID])
+        let res = await runCommand("/usr/bin/pluginkit", arguments: ["-e", election, "-i", ext.bundleID])
         if res.exitCode != 0 {
             let message = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             return .failure(NSError(
@@ -90,39 +143,69 @@ enum PluginManager {
             ))
         }
 
-        _ = runCommand("/usr/bin/qlmanage", arguments: ["-r"])
-        return .success(queryState(for: ext))
-    }
-
-    private struct CommandResult {
-        let exitCode: Int32
-        let stdout: String
-        let stderr: String
+        _ = await runCommand("/usr/bin/qlmanage", arguments: ["-r"])
+        return .success(await queryState(for: ext))
     }
 
     @discardableResult
-    private static func runCommand(_ executable: String, arguments: [String]) -> CommandResult {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
+    public static func runCommand(_ executable: String, arguments: [String]) async -> CommandResult {
+        await withCheckedContinuation { continuation in
+            processQueue.async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: executable)
+                process.arguments = arguments
 
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                process.standardOutput = outPipe
+                process.standardError = errPipe
 
-        do {
-            try process.run()
-            process.waitUntilExit()
-            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            return CommandResult(
-                exitCode: process.terminationStatus,
-                stdout: String(decoding: outData, as: UTF8.self),
-                stderr: String(decoding: errData, as: UTF8.self)
-            )
-        } catch {
-            return CommandResult(exitCode: -1, stdout: "", stderr: error.localizedDescription)
+                let group = DispatchGroup()
+                let box = CommandOutputBox()
+
+                group.enter()
+                process.terminationHandler = { terminatedProcess in
+                    box.setExitCode(terminatedProcess.terminationStatus)
+                    group.leave()
+                }
+
+                do {
+                    try process.run()
+                } catch {
+                    process.terminationHandler = nil
+                    try? outPipe.fileHandleForReading.close()
+                    try? outPipe.fileHandleForWriting.close()
+                    try? errPipe.fileHandleForReading.close()
+                    try? errPipe.fileHandleForWriting.close()
+                    group.leave()
+                    continuation.resume(returning: CommandResult(
+                        exitCode: -1,
+                        stdout: "",
+                        stderr: error.localizedDescription
+                    ))
+                    return
+                }
+
+                group.enter()
+                processQueue.async {
+                    let data = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
+                    try? outPipe.fileHandleForReading.close()
+                    box.setStdout(data)
+                    group.leave()
+                }
+
+                group.enter()
+                processQueue.async {
+                    let data = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+                    try? errPipe.fileHandleForReading.close()
+                    box.setStderr(data)
+                    group.leave()
+                }
+
+                group.notify(queue: processQueue) {
+                    continuation.resume(returning: box.makeResult())
+                }
+            }
         }
     }
 }

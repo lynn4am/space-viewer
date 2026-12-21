@@ -1,5 +1,6 @@
 import CoreFoundation
 import Foundation
+import SpaceViewerAppCore
 import SpaceViewerCore
 
 struct TestFailure: Error, CustomStringConvertible {
@@ -66,6 +67,21 @@ func testConfigRoundTripSaveLoad() throws {
     try ConfigStore.save(cfg, to: url)
     let reloaded = ConfigStore.load(from: url)
     try assertEqual(reloaded, cfg)
+}
+
+func testConfigRangeConstantsAndClamping() throws {
+    try assertEqual(SpaceViewerConfig.maxLinesRange, 1...10_000)
+    try assertEqual(SpaceViewerConfig.maxSizeKBRange, 4...16_384)
+
+    let low = SpaceViewerConfig(maxLines: 0, maxSizeKB: 1).effective()
+    try assertEqual(low.maxLines, SpaceViewerConfig.maxLinesRange.lowerBound)
+    try assertEqual(low.maxSizeKB, SpaceViewerConfig.maxSizeKBRange.lowerBound)
+    try assertEqual(low.maxSizeBytes, SpaceViewerConfig.maxSizeKBRange.lowerBound * 1024)
+
+    let high = SpaceViewerConfig(maxLines: 99_999, maxSizeKB: 99_999).effective()
+    try assertEqual(high.maxLines, SpaceViewerConfig.maxLinesRange.upperBound)
+    try assertEqual(high.maxSizeKB, SpaceViewerConfig.maxSizeKBRange.upperBound)
+    try assertEqual(high.maxSizeBytes, SpaceViewerConfig.maxSizeKBRange.upperBound * 1024)
 }
 
 func testJSONLPreservesKeyOrderUnescapesUnicodeAndKeepsSlashes() throws {
@@ -2319,9 +2335,208 @@ func testArchiveHTMLUsesNativeDisclosureAndListSemantics() throws {
     try assertEqual(countOccurrences(of: ".folder > summary:focus-visible", in: html), 1, "CSS should define a single deduplicated focus-visible rule")
 }
 
+func testPluginManagerRunCommandDrainsLargeStdoutAndStderr() async throws {
+    let payloadBytes = 131_072 // 128 KB (> 64 KB macOS pipe buffer)
+    let script = "head -c \(payloadBytes) /dev/zero | LC_ALL=C tr '\\0' 'E' >&2; head -c \(payloadBytes) /dev/zero | LC_ALL=C tr '\\0' 'O'"
+    let result = await PluginManager.runCommand("/bin/sh", arguments: ["-c", script])
+
+    try assertEqual(result.exitCode, 0, "large stdout+stderr command should exit 0")
+    try assertEqual(result.stdout.utf8.count, payloadBytes, "should drain full >64 KB stdout without truncation")
+    try assertEqual(result.stderr.utf8.count, payloadBytes, "should drain full >64 KB stderr without truncation")
+    try assertTrue(result.stdout.allSatisfy { $0 == "O" }, "stdout bytes should match expected pattern")
+    try assertTrue(result.stderr.allSatisfy { $0 == "E" }, "stderr bytes should match expected pattern")
+
+    let failResult = await PluginManager.runCommand("/bin/sh", arguments: ["-c", "printf 'boom' >&2; exit 42"])
+    try assertEqual(failResult.exitCode, 42, "should propagate non-zero exit code")
+    try assertEqual(failResult.stderr, "boom", "should capture stderr on non-zero exit")
+
+    let missingResult = await PluginManager.runCommand("/nonexistent/spaceviewer-missing-binary", arguments: [])
+    try assertEqual(missingResult.exitCode, -1, "missing executable should return -1")
+    try assertTrue(!missingResult.stderr.isEmpty, "missing executable should report error description")
+}
+
+func testSettingsViewModelAsyncInitialLoadAndToggleLifecycle() async throws {
+    actor QueryRecorder {
+        private var states: [PreviewExtension: PluginElectionState] = [
+            .jsonl: .enabled,
+            .markdown: .disabled,
+            .archive: .notRegistered
+        ]
+        private(set) var queried: [PreviewExtension] = []
+
+        func setState(_ state: PluginElectionState, for ext: PreviewExtension) {
+            states[ext] = state
+        }
+
+        func query(_ ext: PreviewExtension) -> PluginElectionState {
+            queried.append(ext)
+            return states[ext] ?? .notRegistered
+        }
+    }
+
+    actor ToggleGate {
+        private var continuation: CheckedContinuation<Result<PluginElectionState, Error>, Never>?
+        private var enteredContinuation: CheckedContinuation<Void, Never>?
+        private var hasEntered = false
+        private var immediateResult: Result<PluginElectionState, Error>?
+        private(set) var callCount = 0
+
+        func setImmediateResult(_ result: Result<PluginElectionState, Error>?) {
+            immediateResult = result
+        }
+
+        func handle(enabled: Bool, ext: PreviewExtension) async -> Result<PluginElectionState, Error> {
+            callCount += 1
+            if let immediateResult {
+                return immediateResult
+            }
+            hasEntered = true
+            enteredContinuation?.resume()
+            enteredContinuation = nil
+            return await withCheckedContinuation { cont in
+                continuation = cont
+            }
+        }
+
+        func waitUntilEntered() async {
+            if hasEntered { return }
+            await withCheckedContinuation { cont in
+                enteredContinuation = cont
+            }
+        }
+
+        func release(with result: Result<PluginElectionState, Error>) {
+            continuation?.resume(returning: result)
+            continuation = nil
+        }
+    }
+
+    let tempDir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    let configURL = tempDir.appendingPathComponent("config.json")
+
+    let queryRecorder = QueryRecorder()
+    let toggleGate = ToggleGate()
+
+    let vm = await MainActor.run {
+        SettingsViewModel(
+            configURL: configURL,
+            queryState: { ext in
+                await queryRecorder.query(ext)
+            },
+            setEnabled: { enabled, ext in
+                await toggleGate.handle(enabled: enabled, ext: ext)
+            }
+        )
+    }
+
+    // 1. init() must not invoke any plugin queries and must start with toggles disabled.
+    try assertEqual(await queryRecorder.queried.count, 0, "init() should perform zero plugin queries")
+    let initialState = await MainActor.run {
+        (
+            vm.isLoadingInitialStates,
+            vm.isToggleDisabled(for: .jsonl),
+            vm.isToggleDisabled(for: .markdown),
+            vm.isToggleDisabled(for: .archive)
+        )
+    }
+    try assertTrue(initialState.0, "isLoadingInitialStates should start true")
+    try assertTrue(initialState.1 && initialState.2 && initialState.3, "all toggles should be disabled while initial states load")
+
+    // 2. loadInitialStates() queries all 3 extensions and enables toggles.
+    await vm.loadInitialStates()
+    let queriedAfterLoad = await queryRecorder.queried
+    try assertEqual(queriedAfterLoad.count, 3, "should query all 3 extensions")
+    try assertEqual(Set(queriedAfterLoad), Set(PreviewExtension.allCases), "should query .jsonl, .markdown, and .archive")
+
+    let loadedState = await MainActor.run {
+        (
+            vm.isLoadingInitialStates,
+            vm.isJSONLEnabled,
+            vm.isMarkdownEnabled,
+            vm.isArchiveEnabled,
+            vm.isToggleDisabled(for: .jsonl),
+            vm.isToggleDisabled(for: .markdown),
+            vm.isToggleDisabled(for: .archive)
+        )
+    }
+    try assertTrue(!loadedState.0, "isLoadingInitialStates should be false after load")
+    try assertTrue(loadedState.1, "jsonl should be enabled")
+    try assertTrue(!loadedState.2, "markdown should be disabled")
+    try assertTrue(!loadedState.3, "archive should be disabled")
+    try assertTrue(!loadedState.4 && !loadedState.5 && !loadedState.6, "all toggles should become interactive after load")
+
+    // 3. Toggling disables only that extension and ignores duplicate requests while in flight.
+    let mdTask = await MainActor.run {
+        vm.setExtensionEnabled(true, for: .markdown)
+    }
+    try assertTrue(mdTask != nil, "first markdown toggle should start an async task")
+    await toggleGate.waitUntilEntered()
+
+    let inFlightState = await MainActor.run {
+        let duplicateTask = vm.setExtensionEnabled(false, for: .markdown)
+        return (
+            vm.isToggleDisabled(for: .jsonl),
+            vm.isToggleDisabled(for: .markdown),
+            vm.isToggleDisabled(for: .archive),
+            duplicateTask == nil
+        )
+    }
+    try assertTrue(!inFlightState.0, "jsonl toggle should remain enabled while markdown updates")
+    try assertTrue(inFlightState.1, "markdown toggle should be disabled while updating")
+    try assertTrue(!inFlightState.2, "archive toggle should remain enabled while markdown updates")
+    try assertTrue(inFlightState.3, "duplicate toggle for in-flight extension should be ignored")
+    try assertEqual(await toggleGate.callCount, 1, "duplicate toggle should not invoke setEnabled again")
+
+    await toggleGate.release(with: .success(.enabled))
+    _ = await mdTask?.value
+
+    let postToggleState = await MainActor.run {
+        (
+            vm.isMarkdownEnabled,
+            vm.isToggleDisabled(for: .markdown),
+            vm.statusIsError,
+            vm.statusMessage
+        )
+    }
+    try assertTrue(postToggleState.0, "markdown should reflect verified enabled state")
+    try assertTrue(!postToggleState.1, "markdown toggle should re-enable after completion")
+    try assertTrue(!postToggleState.2, "successful toggle should clear error flag")
+    try assertTrue(postToggleState.3.contains(".md"), "status message should mention .md")
+
+    // 4. Toggle failure queries live state asynchronously, reverts the switch, and displays error text.
+    await queryRecorder.setState(.disabled, for: .archive)
+    await toggleGate.setImmediateResult(.failure(NSError(
+        domain: "SpaceViewer.Test",
+        code: 1,
+        userInfo: [NSLocalizedDescriptionKey: "simulated pluginkit failure"]
+    )))
+
+    let failTask = await MainActor.run {
+        vm.setExtensionEnabled(true, for: .archive)
+    }
+    try assertTrue(failTask != nil, "archive toggle should start an async task")
+    _ = await failTask?.value
+
+    let failedState = await MainActor.run {
+        (
+            vm.isArchiveEnabled,
+            vm.isToggleDisabled(for: .archive),
+            vm.statusIsError,
+            vm.statusMessage
+        )
+    }
+    try assertTrue(!failedState.0, "failed toggle should revert switch to live state")
+    try assertTrue(!failedState.1, "archive toggle should re-enable after failure")
+    try assertTrue(failedState.2, "failed toggle should set statusIsError")
+    try assertTrue(failedState.3.contains("simulated pluginkit failure"), "footer should show error description")
+    try assertEqual(await queryRecorder.queried.last, .archive, "failure path should query live state for failed extension")
+}
+
 let cases: [(String, () throws -> Void)] = [
     ("testConfigPartialAndFlexibleMaxSizeDecoding", testConfigPartialAndFlexibleMaxSizeDecoding),
     ("testConfigRoundTripSaveLoad", testConfigRoundTripSaveLoad),
+    ("testConfigRangeConstantsAndClamping", testConfigRangeConstantsAndClamping),
     ("testJSONLPreservesKeyOrderUnescapesUnicodeAndKeepsSlashes", testJSONLPreservesKeyOrderUnescapesUnicodeAndKeepsSlashes),
     ("testJSONLMaxLinesAndMonochromeHTMLRendering", testJSONLMaxLinesAndMonochromeHTMLRendering),
     ("testJSONLSingleLineByteCapTrimsUTF8Cleanly", testJSONLSingleLineByteCapTrimsUTF8Cleanly),
@@ -2365,6 +2580,11 @@ let cases: [(String, () throws -> Void)] = [
     ("testArchiveHTMLUsesNativeDisclosureAndListSemantics", testArchiveHTMLUsesNativeDisclosureAndListSemantics)
 ]
 
+let asyncCases: [(String, () async throws -> Void)] = [
+    ("testPluginManagerRunCommandDrainsLargeStdoutAndStderr", testPluginManagerRunCommandDrainsLargeStdoutAndStderr),
+    ("testSettingsViewModelAsyncInitialLoadAndToggleLifecycle", testSettingsViewModelAsyncInitialLoadAndToggleLifecycle)
+]
+
 var failed = 0
 for (name, fn) in cases {
     do {
@@ -2376,9 +2596,20 @@ for (name, fn) in cases {
     }
 }
 
+for (name, fn) in asyncCases {
+    do {
+        try await fn()
+        print("PASS  \(name)")
+    } catch {
+        failed += 1
+        print("FAIL  \(name): \(error)")
+    }
+}
+
+let totalCases = cases.count + asyncCases.count
 if failed > 0 {
-    print("\n\(failed) of \(cases.count) test(s) failed.")
+    print("\n\(failed) of \(totalCases) test(s) failed.")
     exit(1)
 } else {
-    print("\nAll \(cases.count) tests passed.")
+    print("\nAll \(totalCases) tests passed.")
 }

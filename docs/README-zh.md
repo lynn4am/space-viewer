@@ -59,7 +59,8 @@ space-viewer/
 │   ├── JSONLPreviewExtension/                     # 沙盒化的 .jsonl Quick Look Preview Extension (.appex)
 │   ├── MarkdownPreviewExtension/                  # 沙盒化的 .md Quick Look Preview Extension (.appex)
 │   ├── ArchivePreviewExtension/                   # 沙盒化的压缩包 Quick Look Preview Extension (.appex)
-│   └── SpaceViewerApp/                            # 极简 SwiftUI 设置宿主应用 + pluginkit 开关管理
+│   ├── SpaceViewerApp/                            # 极简 SwiftUI 设置宿主应用 + 异步 pluginkit 开关管理（SpaceViewerAppCore）
+│   └── SpaceViewerAppMain/                        # 宿主 App 可执行入口
 ├── Resources/
 │   ├── App/                                       # 宿主 App Info.plist 与 AppIcon.icns
 │   ├── JSONLPreview/                              # JSONL 扩展 Info.plist 与沙盒 Entitlements.plist

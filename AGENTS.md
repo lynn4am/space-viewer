@@ -26,7 +26,7 @@ Keep these core product invariants intact when making changes:
 
 ```text
 space-viewer/
-├── Package.swift                                  # SpaceViewerCore, SpaceViewerApp, SpaceViewerTests
+├── Package.swift                                  # SpaceViewerCore, SpaceViewerAppCore, SpaceViewerApp, SpaceViewerTests
 ├── Sources/
 │   ├── SpaceViewerCore/                           # Extension-safe pure-Swift library (no Process / AppKit)
 │   │   ├── Config.swift                           # ~/.config/space-viewer/config.json model & real-home loader
@@ -43,9 +43,11 @@ space-viewer/
 │   │   └── PreviewProvider.swift                  # Sandboxed QLPreviewProvider for .md (.appex entry point)
 │   ├── ArchivePreviewExtension/
 │   │   └── PreviewProvider.swift                  # Sandboxed QLPreviewProvider for .zip/.7z/.tar* (.appex entry point)
-│   └── SpaceViewerApp/
-│       ├── SpaceViewerApp.swift                   # Minimal SwiftUI settings window
-│       └── PluginManager.swift                    # pluginkit / qlmanage orchestration (host app only)
+│   ├── SpaceViewerApp/
+│   │   ├── SpaceViewerApp.swift                   # Minimal SwiftUI settings window (SpaceViewerAppCore)
+│   │   └── PluginManager.swift                    # Async pluginkit / qlmanage orchestration (host app only)
+│   └── SpaceViewerAppMain/
+│       └── main.swift                             # Host app executable entry point
 ├── Resources/
 │   ├── App/
 │   │   ├── Info.plist                             # Host app bundle + com.spaceviewer.jsonl UTI declaration
