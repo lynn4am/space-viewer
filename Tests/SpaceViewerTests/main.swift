@@ -456,6 +456,8 @@ func testArchiveReaderZipTarTarGzAnd7zRealArchives() throws {
 
         let html = HTMLRenderer.renderArchive(data)
         try assertTrue(html.contains("<details class=\"folder\" open>"), "\(name) should render collapsible details tree")
+        try assertTrue(html.contains("min-height: 26px;"), "\(name) archive rows and folder summaries should meet >=24px target size")
+        try assertTrue(html.contains(".folder > summary:focus-visible"), "\(name) archive folder summaries should define focus-visible outline")
         try assertTrue(html.contains("中文目录"), "\(name) should preserve Chinese directory name")
         try assertTrue(html.contains("说明.txt"), "\(name) should preserve Chinese file name")
         try assertTrue(!html.contains("__MACOSX"), "\(name) should hide __MACOSX")
@@ -683,6 +685,9 @@ func testCSVParserQuotesGBKAndLimits() throws {
 
     let html = HTMLRenderer.renderCSV(parsed, config: config)
     try assertTrue(html.contains("<table class=\"csv-table\">"), "should render monochrome CSV table")
+    try assertTrue(html.contains("scroll-padding-top: 44px;"), "should set scroll-padding-top for sticky CSV header")
+    try assertTrue(html.contains("min-height: 24px;") && html.contains("min-width: 24px;"), "should enforce 24x24px minimum target size on CSV disclosure summary")
+    try assertTrue(html.contains(".cell-expand summary:focus-visible"), "should define focus-visible outline on CSV disclosure summary")
     try assertTrue(html.contains("cell-expand"), "should render details expansion for truncated cell")
     try assertTrue(html.contains("From archive: table.csv"), "should include archive origin footnote")
     try assertTrue(html.contains("Showing 3 of 4 columns"), "should mention clipped columns in footnote")

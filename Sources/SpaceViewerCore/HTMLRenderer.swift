@@ -995,15 +995,20 @@ public enum HTMLRenderer {
             list-style: none;
             cursor: pointer;
             user-select: none;
+            min-height: 26px;
         }
         .folder > summary::-webkit-details-marker {
             display: none;
+        }
+        .folder > summary:focus-visible {
+            outline: 2px solid var(--fg);
+            outline-offset: -2px;
         }
         .row {
             display: flex;
             align-items: center;
             gap: 6px;
-            min-height: 23px;
+            min-height: 26px;
             padding: 2.5px 6px;
             border-radius: 5px;
             color: var(--fg);
@@ -1132,6 +1137,9 @@ public enum HTMLRenderer {
             }
         }
         * { box-sizing: border-box; }
+        html {
+            scroll-padding-top: 44px;
+        }
         html, body {
             margin: 0;
             padding: 0;
@@ -1181,12 +1189,22 @@ public enum HTMLRenderer {
             white-space: normal;
         }
         .cell-expand summary {
+            display: inline-flex;
+            align-items: center;
+            min-height: 24px;
+            min-width: 24px;
+            vertical-align: middle;
             cursor: pointer;
             list-style: none;
             white-space: nowrap;
+            border-radius: 3px;
         }
         .cell-expand summary::-webkit-details-marker {
             display: none;
+        }
+        .cell-expand summary:focus-visible {
+            outline: 2px solid var(--fg);
+            outline-offset: 1px;
         }
         .cell-expand .ellipsis {
             color: var(--muted);
