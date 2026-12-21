@@ -142,6 +142,146 @@ func testJSONLSingleLineByteCapTrimsUTF8Cleanly() throws {
     try assertTrue(parsed.records[1].isValidJSON, "second line should still parse cleanly")
 }
 
+func testStreamReaderCRLFSplitAcrossChunksAndBOMProbe() throws {
+    // 1. CRLF split across the 3-byte bomProbe boundary ("ab\r" + "\n{\"ok\":true}\r\n")
+    let bomPayload = Data("ab\r\n{\"ok\":true}\r\n".utf8)
+    var bomOffset = 0
+    let bomResult = try StreamReader.readHeadLines(
+        totalFileSize: UInt64(bomPayload.count),
+        maxLines: 10,
+        maxTotalBytes: 1024,
+        maxLineBytes: 256
+    ) { maxCount in
+        guard bomOffset < bomPayload.count else { return Data() }
+        let end = min(bomOffset + maxCount, bomPayload.count)
+        let chunk = bomPayload[bomOffset..<end]
+        bomOffset = end
+        return Data(chunk)
+    }
+    try assertEqual(bomResult.lines.count, 2)
+    try assertEqual(String(decoding: bomResult.lines[0].data, as: UTF8.self), "ab", "should strip CR across bomProbe boundary")
+    try assertEqual(String(decoding: bomResult.lines[1].data, as: UTF8.self), "{\"ok\":true}", "should strip trailing CR")
+    try assertTrue(!bomResult.lines[0].truncatedByLineLimit, "line 1 should not be truncated")
+    try assertTrue(!bomResult.lines[1].truncatedByLineLimit, "line 2 should not be truncated")
+
+    // 2. CRLF split across two 32 KB FileHandle chunks (bomProbe = 3 bytes, chunk 1 = 32_768 bytes)
+    let tempDir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let fileURL = tempDir.appendingPathComponent("crlf_chunk_boundary.jsonl")
+    var fileBytes = Data()
+    fileBytes.reserveCapacity(33_000)
+    let filler = Data("{\"i\":0}\n".utf8) // 8 bytes * 4095 = 32_760 bytes
+    for _ in 0..<4095 {
+        fileBytes.append(filler)
+    }
+    // 10-byte payload puts '\r' at index 32_770 (last byte of chunk 1) and '\n' at index 32_771 (first byte of chunk 2)
+    fileBytes.append(Data("{\"k\":\"xy\"}\r\n".utf8))
+    fileBytes.append(Data("{\"after\":true}\n".utf8))
+    try fileBytes.write(to: fileURL)
+
+    let chunkResult = try StreamReader.readHeadLines(
+        url: fileURL,
+        maxLines: 5000,
+        maxTotalBytes: 64 * 1024,
+        maxLineBytes: 512
+    )
+    try assertEqual(chunkResult.lines.count, 4097)
+    try assertEqual(
+        String(decoding: chunkResult.lines[4095].data, as: UTF8.self),
+        "{\"k\":\"xy\"}",
+        "should strip CR when CRLF splits across 32 KB chunks"
+    )
+    try assertEqual(String(decoding: chunkResult.lines[4096].data, as: UTF8.self), "{\"after\":true}")
+    try assertTrue(!chunkResult.stoppedByLineLimit, "should not hit line limit")
+    try assertTrue(!chunkResult.stoppedBySizeLimit, "should not hit size limit")
+    try assertTrue(!chunkResult.hasMoreData, "should reach EOF cleanly")
+}
+
+func testStreamReaderExactPerLineLimitAndOverflow() throws {
+    let exactA = String(repeating: "a", count: 256)
+    let exactB = String(repeating: "b", count: 256)
+    let overC = String(repeating: "c", count: 257)
+    let payload = Data("\(exactA)\n\(exactB)\n\(overC)\n{\"tail\":1}\n".utf8)
+
+    // Feed in small 64-byte chunks so exact-limit lines also span multiple chunks
+    var offset = 0
+    let result = try StreamReader.readHeadLines(
+        totalFileSize: UInt64(payload.count),
+        maxLines: 10,
+        maxTotalBytes: 4096,
+        maxLineBytes: 256
+    ) { maxCount in
+        guard offset < payload.count else { return Data() }
+        let step = min(maxCount, 64)
+        let end = min(offset + step, payload.count)
+        let chunk = payload[offset..<end]
+        offset = end
+        return Data(chunk)
+    }
+
+    try assertEqual(result.lines.count, 4)
+    try assertEqual(result.lines[0].data.count, 256)
+    try assertTrue(!result.lines[0].truncatedByLineLimit, "exact perLineLimit line must not be marked truncated")
+    try assertEqual(result.lines[1].data.count, 256)
+    try assertTrue(!result.lines[1].truncatedByLineLimit, "multi-chunk exact perLineLimit line must not be marked truncated")
+    try assertEqual(result.lines[2].data.count, 256)
+    try assertTrue(result.lines[2].truncatedByLineLimit, "perLineLimit + 1 line must be marked truncated")
+    try assertEqual(String(decoding: result.lines[3].data, as: UTF8.self), "{\"tail\":1}")
+    try assertTrue(!result.lines[3].truncatedByLineLimit, "line after truncated line must reset truncation state")
+}
+
+func testStreamReaderMaxTotalBytesCutAndMaxLinesMidChunkStop() throws {
+    // 1. maxTotalBytes cuts mid-way through line 2
+    let sizePayload = Data("{\"line\":1}\n{\"line\":2,\"payload\":\"abcdefghij\"}\n".utf8)
+    var sizeOffset = 0
+    let sizeResult = try StreamReader.readHeadLines(
+        totalFileSize: UInt64(sizePayload.count),
+        maxLines: 10,
+        maxTotalBytes: 25,
+        maxLineBytes: 256
+    ) { maxCount in
+        guard sizeOffset < sizePayload.count else { return Data() }
+        let end = min(sizeOffset + maxCount, sizePayload.count)
+        let chunk = sizePayload[sizeOffset..<end]
+        sizeOffset = end
+        return Data(chunk)
+    }
+
+    try assertEqual(sizeResult.lines.count, 2)
+    try assertEqual(sizeResult.bytesRead, 25)
+    try assertTrue(sizeResult.stoppedBySizeLimit, "should stop by maxTotalBytes")
+    try assertTrue(!sizeResult.stoppedByLineLimit, "should not stop by maxLines")
+    try assertTrue(sizeResult.hasMoreData, "should report hasMoreData")
+    try assertTrue(!sizeResult.lines[0].truncatedBySizeLimit, "complete first line should not be marked truncatedBySizeLimit")
+    try assertTrue(sizeResult.lines[1].truncatedBySizeLimit, "cut second line should be marked truncatedBySizeLimit")
+    try assertEqual(String(decoding: sizeResult.lines[1].data, as: UTF8.self), "{\"line\":2,\"pay")
+
+    // 2. maxLines stops mid-chunk with leftover bytes remaining in the same chunk
+    let linePayload = Data("{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n{\"n\":4}\n".utf8)
+    var lineOffset = 0
+    let lineResult = try StreamReader.readHeadLines(
+        totalFileSize: UInt64(linePayload.count),
+        maxLines: 2,
+        maxTotalBytes: 1024,
+        maxLineBytes: 256
+    ) { maxCount in
+        guard lineOffset < linePayload.count else { return Data() }
+        let end = min(lineOffset + maxCount, linePayload.count)
+        let chunk = linePayload[lineOffset..<end]
+        lineOffset = end
+        return Data(chunk)
+    }
+
+    try assertEqual(lineResult.lines.count, 2)
+    try assertEqual(lineResult.bytesRead, 16, "bytesRead should stop right after the 2nd line's newline")
+    try assertTrue(lineResult.stoppedByLineLimit, "should stop by maxLines")
+    try assertTrue(!lineResult.stoppedBySizeLimit, "should not stop by maxTotalBytes")
+    try assertTrue(lineResult.hasMoreData, "leftover bytes in chunk must set hasMoreData")
+    try assertEqual(String(decoding: lineResult.lines[0].data, as: UTF8.self), "{\"n\":1}")
+    try assertEqual(String(decoding: lineResult.lines[1].data, as: UTF8.self), "{\"n\":2}")
+}
+
 func testMarkdownHeadTextTruncationAndBOM() throws {
     let tempDir = try makeTempDir()
     defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -966,6 +1106,9 @@ let cases: [(String, () throws -> Void)] = [
     ("testJSONLPreservesKeyOrderUnescapesUnicodeAndKeepsSlashes", testJSONLPreservesKeyOrderUnescapesUnicodeAndKeepsSlashes),
     ("testJSONLMaxLinesAndMonochromeHTMLRendering", testJSONLMaxLinesAndMonochromeHTMLRendering),
     ("testJSONLSingleLineByteCapTrimsUTF8Cleanly", testJSONLSingleLineByteCapTrimsUTF8Cleanly),
+    ("testStreamReaderCRLFSplitAcrossChunksAndBOMProbe", testStreamReaderCRLFSplitAcrossChunksAndBOMProbe),
+    ("testStreamReaderExactPerLineLimitAndOverflow", testStreamReaderExactPerLineLimitAndOverflow),
+    ("testStreamReaderMaxTotalBytesCutAndMaxLinesMidChunkStop", testStreamReaderMaxTotalBytesCutAndMaxLinesMidChunkStop),
     ("testMarkdownHeadTextTruncationAndBOM", testMarkdownHeadTextTruncationAndBOM),
     ("testMarkdownFrontmatterAndNonFrontmatterRule", testMarkdownFrontmatterAndNonFrontmatterRule),
     ("testMarkdownGFMTablesTasksCalloutsAndCodeBlocks", testMarkdownGFMTablesTasksCalloutsAndCodeBlocks),
