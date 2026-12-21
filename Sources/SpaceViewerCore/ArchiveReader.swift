@@ -598,7 +598,8 @@ private let boundedSkipCallback: LibArchiveLibrary.SkipCallback = { _, clientDat
     let ctx = Unmanaged<BoundedReadContext>.fromOpaque(clientData).takeUnretainedValue()
     let current = Int64(Darwin.lseek(ctx.fd, 0, SEEK_CUR))
     guard current >= 0 else { return 0 }
-    let target = min(ctx.fileSize, current + request)
+    let target = ArchiveReader.clampedSkipTarget(current: current, request: request, fileSize: ctx.fileSize)
+    guard target > current else { return 0 }
     let moved = Int64(Darwin.lseek(ctx.fd, off_t(target), SEEK_SET))
     guard moved >= current else { return 0 }
     return moved - current
@@ -607,6 +608,14 @@ private let boundedSkipCallback: LibArchiveLibrary.SkipCallback = { _, clientDat
 // MARK: - Public ArchiveReader
 
 public enum ArchiveReader {
+    public static func clampedSkipTarget(current: Int64, request: Int64, fileSize: Int64) -> Int64 {
+        guard current >= 0 else { return 0 }
+        guard request > 0, current < fileSize else { return current }
+        let remaining = fileSize - current
+        let delta = min(request, remaining)
+        return current + delta
+    }
+
     public static func load(
         url: URL,
         config: EffectivePreviewConfig = SpaceViewerConfig.default.effective(),

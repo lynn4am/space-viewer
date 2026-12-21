@@ -960,6 +960,139 @@ func testPreviewSizeEstimatorContentHuggingAndBounds() throws {
     try assertEqual(csvSize.height, 880.0, "50-row CSV should open tall")
 }
 
+func makeCraftedLargeSizeTarData(fileName: String, declaredSize: Int64) -> Data {
+    var header = [UInt8](repeating: 0, count: 512)
+    let nameBytes = Array(fileName.utf8.prefix(100))
+    for (index, byte) in nameBytes.enumerated() {
+        header[index] = byte
+    }
+
+    func writeASCII(_ text: String, at offset: Int) {
+        for (index, byte) in text.utf8.enumerated() {
+            header[offset + index] = byte
+        }
+    }
+
+    writeASCII("0000644\0", at: 100)
+    writeASCII("0000000\0", at: 108)
+    writeASCII("0000000\0", at: 116)
+
+    // GNU tar base-256 size encoding: 0x80 followed by 3 zero bytes and 8 big-endian size bytes.
+    header[124] = 0x80
+    let unsignedSize = UInt64(bitPattern: declaredSize)
+    for i in 0..<8 {
+        header[128 + i] = UInt8((unsignedSize >> (56 - 8 * i)) & 0xFF)
+    }
+
+    writeASCII("00000000000\0", at: 136)
+    for i in 148..<156 {
+        header[i] = 0x20 // Spaces for checksum calculation
+    }
+    header[156] = UInt8(ascii: "0") // Regular file
+    writeASCII("ustar\0", at: 257)
+    writeASCII("00", at: 263)
+
+    let checksum = header.reduce(0) { $0 + Int($1) }
+    let octalChecksum = String(checksum, radix: 8)
+    let paddedChecksum = String(repeating: "0", count: max(0, 6 - octalChecksum.count)) + octalChecksum
+    writeASCII(paddedChecksum, at: 148)
+    header[154] = 0
+    header[155] = 0x20
+
+    var out = Data(header)
+    out.append(Data(repeating: 0, count: 1024)) // Two 512-byte EOF blocks
+    return out
+}
+
+func testBoundedSkipTargetClampingAndOverflowSafety() throws {
+    // Normal skip within file bounds
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: 512, request: 256, fileSize: 4096),
+        768,
+        "normal skip within bounds should advance by request"
+    )
+
+    // Request exceeding file size without overflow
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: 512, request: 8192, fileSize: 1024),
+        1024,
+        "skip past EOF should clamp to fileSize"
+    )
+
+    // Extreme request == Int64.max with positive current (previously overflowed current + request)
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: 512, request: Int64.max, fileSize: 1024),
+        1024,
+        "Int64.max skip request should clamp to fileSize without overflowing"
+    )
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: 1, request: Int64.max, fileSize: Int64.max),
+        Int64.max,
+        "Int64.max skip request with Int64.max fileSize should clamp to Int64.max without overflowing"
+    )
+
+    // current >= fileSize must not seek backward or underflow
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: 1024, request: 512, fileSize: 1024),
+        1024,
+        "skip at EOF should stay at current"
+    )
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: 2048, request: Int64.max, fileSize: 1024),
+        2048,
+        "current past fileSize should stay at current without seeking backward"
+    )
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: 10, request: 5, fileSize: Int64.min),
+        10,
+        "negative fileSize with positive current should not underflow"
+    )
+
+    // Non-positive request and negative current
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: 512, request: 0, fileSize: 1024),
+        512,
+        "zero request should stay at current"
+    )
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: 512, request: -1, fileSize: 1024),
+        512,
+        "negative request should stay at current"
+    )
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: 512, request: Int64.min, fileSize: 1024),
+        512,
+        "Int64.min request should stay at current"
+    )
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: -1, request: 100, fileSize: 1024),
+        0,
+        "negative current should return 0"
+    )
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: Int64.min, request: Int64.max, fileSize: 1024),
+        0,
+        "Int64.min current should return 0"
+    )
+}
+
+func testArchiveReaderCraftedHugeTarEntryDoesNotOverflow() throws {
+    let tempDir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let declaredSize = Int64.max - 511
+    let tarURL = tempDir.appendingPathComponent("crafted_huge.tar")
+    try makeCraftedLargeSizeTarData(fileName: "huge.bin", declaredSize: declaredSize).write(to: tarURL)
+
+    let content = try ArchiveReader.load(url: tarURL)
+    guard case .archive(let data) = content else {
+        throw TestFailure(description: "crafted_huge.tar should decode as archive without crashing")
+    }
+    try assertEqual(data.fileCount, 1, "crafted TAR should report the parsed entry")
+    try assertEqual(data.nodes.first?.name, "huge.bin")
+    try assertEqual(data.nodes.first?.size, UInt64(declaredSize))
+}
+
 let cases: [(String, () throws -> Void)] = [
     ("testConfigPartialAndFlexibleMaxSizeDecoding", testConfigPartialAndFlexibleMaxSizeDecoding),
     ("testConfigRoundTripSaveLoad", testConfigRoundTripSaveLoad),
@@ -979,7 +1112,9 @@ let cases: [(String, () throws -> Void)] = [
     ("testArchiveReaderSingleCompressedStreamsAndEdgeCases", testArchiveReaderSingleCompressedStreamsAndEdgeCases),
     ("testCSVParserQuotesGBKAndLimits", testCSVParserQuotesGBKAndLimits),
     ("testArchiveSingleFileJSONLZipAndCSVZip", testArchiveSingleFileJSONLZipAndCSVZip),
-    ("testPreviewSizeEstimatorContentHuggingAndBounds", testPreviewSizeEstimatorContentHuggingAndBounds)
+    ("testPreviewSizeEstimatorContentHuggingAndBounds", testPreviewSizeEstimatorContentHuggingAndBounds),
+    ("testBoundedSkipTargetClampingAndOverflowSafety", testBoundedSkipTargetClampingAndOverflowSafety),
+    ("testArchiveReaderCraftedHugeTarEntryDoesNotOverflow", testArchiveReaderCraftedHugeTarEntryDoesNotOverflow)
 ]
 
 var failed = 0
