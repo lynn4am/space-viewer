@@ -1000,14 +1000,30 @@ public enum MarkdownFormatter {
     }
 
     private static func stripHTMLComments(_ input: String) -> String {
-        var result = input
-        while let start = result.range(of: "<!--") {
-            if let end = result.range(of: "-->", range: start.upperBound..<result.endIndex) {
-                result.removeSubrange(start.lowerBound..<end.upperBound)
-            } else {
-                result.removeSubrange(start.lowerBound..<result.endIndex)
-                break
+        guard let firstStart = input.range(of: "<!--", options: .literal) else {
+            return input
+        }
+
+        var result = String()
+        result.reserveCapacity(input.utf8.count)
+
+        var cursor = input.startIndex
+        var start: Range<String.Index>? = firstStart
+        while let commentStart = start {
+            result.append(contentsOf: input[cursor..<commentStart.lowerBound])
+            guard let commentEnd = input.range(
+                of: "-->",
+                options: .literal,
+                range: commentStart.upperBound..<input.endIndex
+            ) else {
+                return result
             }
+            cursor = commentEnd.upperBound
+            start = input.range(of: "<!--", options: .literal, range: cursor..<input.endIndex)
+        }
+
+        if cursor < input.endIndex {
+            result.append(contentsOf: input[cursor..<input.endIndex])
         }
         return result
     }

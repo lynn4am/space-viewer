@@ -305,6 +305,69 @@ func testMarkdownHTMLSanitizationAndTruncatedFenceHealing() throws {
     try assertTrue(html.contains("Showing first 64 KB"), "should show subtle truncation footnote")
 }
 
+func testMarkdownHTMLCommentStrippingEdgeCasesAndLinearTime() throws {
+    let adjacentMD = """
+    <div>before<!-- first --><!-- second -->middle<!----><!---->after</div>
+    """
+    let adjacentParsed = MarkdownFormatter.render(markdown: adjacentMD, fileName: "adjacent-comments.md")
+    try assertTrue(
+        adjacentParsed.bodyHTML.contains("&lt;div&gt;beforemiddleafter&lt;/div&gt;"),
+        "should strip multiple adjacent HTML comments while preserving surrounding text"
+    )
+    try assertTrue(!adjacentParsed.bodyHTML.contains("first"), "should remove first adjacent comment")
+    try assertTrue(!adjacentParsed.bodyHTML.contains("second"), "should remove second adjacent comment")
+    try assertTrue(!adjacentParsed.bodyHTML.contains("&lt;!--"), "should not leave comment delimiters")
+
+    let unclosedInlineBlockMD = """
+    <div>visible<!-- trailing unclosed comment without end
+    """
+    let unclosedBlockParsed = MarkdownFormatter.render(markdown: unclosedInlineBlockMD, fileName: "unclosed-block.md")
+    try assertTrue(
+        unclosedBlockParsed.bodyHTML.contains("&lt;div&gt;visible"),
+        "should preserve content before unclosed HTML comment"
+    )
+    try assertTrue(
+        !unclosedBlockParsed.bodyHTML.contains("trailing unclosed"),
+        "should truncate unclosed trailing HTML comment to end of block"
+    )
+
+    let standaloneUnclosedMD = """
+    Visible paragraph
+
+    <!-- standalone unclosed comment at EOF
+    """
+    let standaloneParsed = MarkdownFormatter.render(markdown: standaloneUnclosedMD, fileName: "unclosed-eof.md")
+    try assertTrue(
+        standaloneParsed.bodyHTML.contains("Visible paragraph"),
+        "should preserve preceding markdown content before standalone unclosed comment"
+    )
+    try assertTrue(
+        !standaloneParsed.bodyHTML.contains("standalone unclosed"),
+        "should strip standalone unclosed HTML comment"
+    )
+
+    // ~450 KB HTML block (under the 512 KB default cap) with a 100 KB prefix and 50,000 comments.
+    // Previously triggered O(N^2) scanning and memory shifting in stripHTMLComments.
+    let prefix = String(repeating: "a", count: 100_000)
+    let comments = String(repeating: "<!---->", count: 50_000)
+    let largeMD = "<div>\(prefix)\(comments)</div>\n"
+    try assertTrue(largeMD.utf8.count < 512 * 1024, "test payload should stay under 512 KB default cap")
+
+    let startTime = CFAbsoluteTimeGetCurrent()
+    let largeParsed = MarkdownFormatter.render(markdown: largeMD, fileName: "many-comments.md")
+    let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+
+    try assertTrue(
+        largeParsed.bodyHTML.contains("&lt;div&gt;\(prefix)&lt;/div&gt;"),
+        "should strip all 50,000 comments and preserve surrounding block content"
+    )
+    try assertTrue(!largeParsed.bodyHTML.contains("&lt;!--"), "should not leave any HTML comments behind")
+    try assertTrue(
+        elapsed < 5.0,
+        "should strip 50,000 HTML comments in linear time (took \(String(format: "%.3f", elapsed))s)"
+    )
+}
+
 func runShell(_ command: String) throws {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -971,6 +1034,7 @@ let cases: [(String, () throws -> Void)] = [
     ("testMarkdownGFMTablesTasksCalloutsAndCodeBlocks", testMarkdownGFMTablesTasksCalloutsAndCodeBlocks),
     ("testMarkdownImagesPlaceholdersAndDataURI", testMarkdownImagesPlaceholdersAndDataURI),
     ("testMarkdownHTMLSanitizationAndTruncatedFenceHealing", testMarkdownHTMLSanitizationAndTruncatedFenceHealing),
+    ("testMarkdownHTMLCommentStrippingEdgeCasesAndLinearTime", testMarkdownHTMLCommentStrippingEdgeCasesAndLinearTime),
     ("testArchivePathDecoderUTF8AndGBKFallback", testArchivePathDecoderUTF8AndGBKFallback),
     ("testArchiveTreeBuilderSortingNoiseAndEncryptionPropagation", testArchiveTreeBuilderSortingNoiseAndEncryptionPropagation),
     ("testArchiveReaderZipTarTarGzAnd7zRealArchives", testArchiveReaderZipTarTarGzAnd7zRealArchives),
