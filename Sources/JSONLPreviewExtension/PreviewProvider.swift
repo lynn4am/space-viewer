@@ -18,10 +18,10 @@ final class SpaceViewerJSONLPreviewProvider: QLPreviewProvider, QLPreviewingCont
             html = HTMLRenderer.renderJSONL(parsed, config: config)
             canvasSize = PreviewSizeEstimator.estimateJSONL(parsed, config: config)
             logger.notice(
-                "Rendered JSONL \(fileURL.lastPathComponent, privacy: .public): records=\(parsed.records.count) bytes=\(parsed.bytesRead) size=\(Int(canvasSize.width))x\(Int(canvasSize.height))"
+                "Rendered JSONL \(fileURL.lastPathComponent, privacy: .private(mask: .hash)): records=\(parsed.records.count) bytes=\(parsed.bytesRead) size=\(Int(canvasSize.width))x\(Int(canvasSize.height))"
             )
         } catch {
-            logger.error("Failed to preview JSONL \(fileURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            logger.error("Failed to preview JSONL \(fileURL.lastPathComponent, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private)")
             html = HTMLRenderer.renderError(fileName: fileURL.lastPathComponent, message: error.localizedDescription)
             canvasSize = PreviewSizeEstimator.errorSize
         }

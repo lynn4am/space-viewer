@@ -20,23 +20,23 @@ final class SpaceViewerArchivePreviewProvider: QLPreviewProvider, QLPreviewingCo
                 html = HTMLRenderer.renderArchive(parsed)
                 canvasSize = PreviewSizeEstimator.estimateArchive(parsed)
                 logger.notice(
-                    "Rendered Archive \(fileURL.lastPathComponent, privacy: .public): format=\(parsed.formatName, privacy: .public) files=\(parsed.fileCount) folders=\(parsed.folderCount) encrypted=\(parsed.hasEncryptedContent) size=\(Int(canvasSize.width))x\(Int(canvasSize.height))"
+                    "Rendered Archive \(fileURL.lastPathComponent, privacy: .private(mask: .hash)): format=\(parsed.formatName, privacy: .public) files=\(parsed.fileCount) folders=\(parsed.folderCount) encrypted=\(parsed.hasEncryptedContent) size=\(Int(canvasSize.width))x\(Int(canvasSize.height))"
                 )
             case .jsonl(let parsed):
                 html = HTMLRenderer.renderJSONL(parsed, config: config)
                 canvasSize = PreviewSizeEstimator.estimateJSONL(parsed, config: config)
                 logger.notice(
-                    "Rendered compressed JSONL \(fileURL.lastPathComponent, privacy: .public): records=\(parsed.records.count) truncated=\(parsed.hasMoreData) size=\(Int(canvasSize.width))x\(Int(canvasSize.height))"
+                    "Rendered compressed JSONL \(fileURL.lastPathComponent, privacy: .private(mask: .hash)): records=\(parsed.records.count) truncated=\(parsed.hasMoreData) size=\(Int(canvasSize.width))x\(Int(canvasSize.height))"
                 )
             case .csv(let parsed):
                 html = HTMLRenderer.renderCSV(parsed, config: config)
                 canvasSize = PreviewSizeEstimator.estimateCSV(parsed)
                 logger.notice(
-                    "Rendered compressed CSV \(fileURL.lastPathComponent, privacy: .public): rows=\(parsed.rows.count) cols=\(parsed.displayedColumnCount) truncated=\(parsed.hasMoreData) size=\(Int(canvasSize.width))x\(Int(canvasSize.height))"
+                    "Rendered compressed CSV \(fileURL.lastPathComponent, privacy: .private(mask: .hash)): rows=\(parsed.rows.count) cols=\(parsed.displayedColumnCount) truncated=\(parsed.hasMoreData) size=\(Int(canvasSize.width))x\(Int(canvasSize.height))"
                 )
             }
         } catch {
-            logger.error("Failed to preview Archive \(fileURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            logger.error("Failed to preview Archive \(fileURL.lastPathComponent, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private)")
             html = HTMLRenderer.renderError(fileName: fileURL.lastPathComponent, message: error.localizedDescription)
             canvasSize = PreviewSizeEstimator.errorSize
         }
