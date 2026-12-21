@@ -789,6 +789,197 @@ func testArchiveSingleFileJSONLZipAndCSVZip() throws {
     try assertTrue(encArchive.allEntriesEncrypted, "encrypted single-file csv.zip should stay muted")
 }
 
+func testArchiveSinglePassDirectPreviewAndScanBudget() throws {
+    let tempDir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    let quoted = tempDir.path.replacingOccurrences(of: "'", with: "'\\''")
+    let effective = SpaceViewerConfig(maxLines: 2, maxSizeKB: 64).effective()
+
+    // 1. Single-file .jsonl across zip, 7z, tar, tar.gz, tar.bz2, tar.xz with Finder noise
+    let jsonlSrc = tempDir.appendingPathComponent("single_jsonl", isDirectory: true)
+    try FileManager.default.createDirectory(at: jsonlSrc.appendingPathComponent("__MACOSX"), withIntermediateDirectories: true)
+    let jsonlBody = "{\"id\":1,\"name\":\"第一条\"}\n{\"id\":2,\"name\":\"第二条\"}\n{\"id\":3,\"name\":\"第三条\"}\n"
+    try Data(jsonlBody.utf8).write(to: jsonlSrc.appendingPathComponent("events.jsonl"))
+    try Data("noise".utf8).write(to: jsonlSrc.appendingPathComponent("__MACOSX/._events.jsonl"))
+    try Data("noise".utf8).write(to: jsonlSrc.appendingPathComponent(".DS_Store"))
+
+    try runShell("cd '\(quoted)/single_jsonl' && zip -q -r ../single.zip .")
+    try runShell("cd '\(quoted)/single_jsonl' && tar -cf ../single.tar .")
+    try runShell("cd '\(quoted)/single_jsonl' && tar -czf ../single.tar.gz .")
+    try runShell("cd '\(quoted)/single_jsonl' && tar -cjf ../single.tar.bz2 .")
+    try runShell("cd '\(quoted)/single_jsonl' && tar -cJf ../single.tar.xz .")
+    try runShell("cd '\(quoted)/single_jsonl' && tar -cf ../single.7z --format 7zip .")
+
+    for name in ["single.zip", "single.tar", "single.tar.gz", "single.tar.bz2", "single.tar.xz", "single.7z"] {
+        let url = tempDir.appendingPathComponent(name)
+        let result = try ArchiveReader.loadWithDiagnostics(url: url, config: effective)
+        guard case .jsonl(let parsed) = result.content else {
+            throw TestFailure(description: "\(name) should render directly as JSONL in a single pass")
+        }
+        try assertEqual(parsed.records.count, 2, "\(name) should respect max_lines")
+        try assertTrue(parsed.stoppedByLineLimit, "\(name) should report line limit truncation")
+        try assertEqual(parsed.sourceDescription, "From archive: events.jsonl", "\(name) should preserve archive entry source")
+        try assertEqual(result.diagnostics.readerOpenCount, 1, "\(name) should open libarchive exactly once")
+        try assertEqual(result.diagnostics.rewindCount, 0, "\(name) should perform zero fd rewinds")
+    }
+
+    // 2. Single-file .tsv inside a single wrapper folder across compressed container formats
+    let tsvSrc = tempDir.appendingPathComponent("single_tsv/export", isDirectory: true)
+    try FileManager.default.createDirectory(at: tsvSrc, withIntermediateDirectories: true)
+    let tsvBody = "id\tmetric\tvalue\n1\tlatency\t12\n2\tbytes\t4096\n3\tignored\t99\n"
+    try Data(tsvBody.utf8).write(to: tsvSrc.appendingPathComponent("metrics.tsv"))
+    try runShell("cd '\(quoted)/single_tsv' && zip -q -r ../wrapped_tsv.zip export")
+    try runShell("cd '\(quoted)/single_tsv' && tar -czf ../wrapped_tsv.tar.gz export")
+    try runShell("cd '\(quoted)/single_tsv' && tar -cf ../wrapped_tsv.7z --format 7zip export")
+
+    for name in ["wrapped_tsv.zip", "wrapped_tsv.tar.gz", "wrapped_tsv.7z"] {
+        let url = tempDir.appendingPathComponent(name)
+        let result = try ArchiveReader.loadWithDiagnostics(url: url, config: effective)
+        guard case .csv(let parsed) = result.content else {
+            throw TestFailure(description: "\(name) should render directly as TSV/CSV in a single pass")
+        }
+        try assertEqual(parsed.headers?.map(\CSVCell.displayText), ["id", "metric", "value"])
+        try assertEqual(parsed.rows.count, 2)
+        try assertTrue(parsed.stoppedByLineLimit, "\(name) should respect max_lines")
+        try assertEqual(parsed.sourceDescription, "From archive: export/metrics.tsv")
+        try assertEqual(result.diagnostics.readerOpenCount, 1, "\(name) should open libarchive exactly once")
+        try assertEqual(result.diagnostics.rewindCount, 0, "\(name) should perform zero fd rewinds")
+    }
+
+    // 3. Single-pass scan budget regression: large incompressible-ish single-file .tar.gz
+    // Must complete in <= 1x archive size with 1 reader open and 0 rewinds (fails if Pass 2 is reintroduced).
+    let largeSrc = tempDir.appendingPathComponent("large_single", isDirectory: true)
+    try FileManager.default.createDirectory(at: largeSrc, withIntermediateDirectories: true)
+    let hexChars = Array("0123456789abcdef")
+    var state: UInt64 = 0xD1B54A32D192ED03
+    var largeJSONL = ""
+    largeJSONL.reserveCapacity(140 * 1024)
+    for row in 1...1200 {
+        var token = ""
+        token.reserveCapacity(96)
+        for _ in 0..<48 {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            let b = Int((state >> 56) & 0xFF)
+            token.append(hexChars[b >> 4])
+            token.append(hexChars[b & 0x0F])
+        }
+        largeJSONL += "{\"row\":\(row),\"blob\":\"\(token)\"}\n"
+    }
+    try Data(largeJSONL.utf8).write(to: largeSrc.appendingPathComponent("large.jsonl"))
+    try runShell("cd '\(quoted)/large_single' && tar -czf ../large.jsonl.tar.gz large.jsonl")
+
+    let largeTarGzURL = tempDir.appendingPathComponent("large.jsonl.tar.gz")
+    let archiveSize = Int64(StreamReader.fileSize(of: largeTarGzURL))
+    try assertTrue(archiveSize > 48 * 1024, "large.jsonl.tar.gz should exceed 32 KiB probe buffer (got \(archiveSize))")
+
+    let singlePassResult = try ArchiveReader.loadWithDiagnostics(
+        url: largeTarGzURL,
+        config: effective,
+        limits: ArchiveScanLimits(maxEntries: 100, maxScanBytes: archiveSize, maxScanDurationSeconds: 5.0)
+    )
+    guard case .jsonl(let largeParsed) = singlePassResult.content else {
+        throw TestFailure(description: "large.jsonl.tar.gz should render directly as JSONL within a single scan budget")
+    }
+    try assertEqual(largeParsed.records.count, 2)
+    try assertTrue(largeParsed.stoppedByLineLimit, "large.jsonl.tar.gz should honor max_lines")
+    try assertEqual(largeParsed.sourceDescription, "From archive: large.jsonl")
+    try assertEqual(singlePassResult.diagnostics.readerOpenCount, 1, "must open libarchive only once")
+    try assertEqual(singlePassResult.diagnostics.rewindCount, 0, "must not rewind fd for a second pass")
+    try assertTrue(
+        singlePassResult.diagnostics.totalBytesRead <= archiveSize,
+        "single-pass scan must read at most 1x archive size (read \(singlePassResult.diagnostics.totalBytesRead) > \(archiveSize))"
+    )
+    try assertTrue(!singlePassResult.diagnostics.stoppedByScanBudget, "should not trip scan budget when budget covers 1 pass")
+
+    // Tight scan budget on the same archive must fall back cleanly to .archive with stoppedByScanBudget == true
+    let tightResult = try ArchiveReader.loadWithDiagnostics(
+        url: largeTarGzURL,
+        config: effective,
+        limits: ArchiveScanLimits(maxEntries: 100, maxScanBytes: 16 * 1024, maxScanDurationSeconds: 5.0)
+    )
+    guard case .archive(let tightArchive) = tightResult.content else {
+        throw TestFailure(description: "over-budget single-file tar.gz should fall back to archive tree")
+    }
+    try assertTrue(tightArchive.stoppedByScanBudget, "should report stoppedByScanBudget")
+    try assertEqual(tightArchive.fileCount, 1)
+    try assertEqual(tightResult.diagnostics.readerOpenCount, 1)
+    try assertEqual(tightResult.diagnostics.rewindCount, 0)
+
+    // 4. Multi-file tar.gz starting with .jsonl discards speculative buffer on entry 2
+    let multiTarSrc = tempDir.appendingPathComponent("multi_tar", isDirectory: true)
+    try FileManager.default.createDirectory(at: multiTarSrc, withIntermediateDirectories: true)
+    try Data(jsonlBody.utf8).write(to: multiTarSrc.appendingPathComponent("01_first.jsonl"))
+    try Data("second file\n".utf8).write(to: multiTarSrc.appendingPathComponent("02_second.txt"))
+    try runShell("cd '\(quoted)/multi_tar' && tar -czf ../multi_first_jsonl.tar.gz 01_first.jsonl 02_second.txt")
+
+    let multiTarResult = try ArchiveReader.loadWithDiagnostics(
+        url: tempDir.appendingPathComponent("multi_first_jsonl.tar.gz"),
+        config: effective
+    )
+    guard case .archive(let multiTarArchive) = multiTarResult.content else {
+        throw TestFailure(description: "multi-file archive starting with .jsonl should fall back to archive tree")
+    }
+    try assertEqual(multiTarArchive.fileCount, 2)
+    try assertEqual(multiTarResult.diagnostics.readerOpenCount, 1)
+    try assertEqual(multiTarResult.diagnostics.rewindCount, 0)
+
+    // 5. Duplicate-path ZIP entries discard speculative preview and fall back to archive tree
+    let dupZipData = makeRawZipData(entries: [
+        (nameBytes: Array("dup.jsonl".utf8), payload: Array("{\"v\":1}\n".utf8), flags: 0),
+        (nameBytes: Array("dup.jsonl".utf8), payload: Array("{\"v\":2}\n".utf8), flags: 0)
+    ])
+    let dupZipURL = tempDir.appendingPathComponent("dup.jsonl.zip")
+    try dupZipData.write(to: dupZipURL)
+    let dupResult = try ArchiveReader.loadWithDiagnostics(url: dupZipURL, config: effective)
+    guard case .archive(let dupArchive) = dupResult.content else {
+        throw TestFailure(description: "duplicate-path archive should discard speculative preview and return archive tree")
+    }
+    try assertEqual(dupArchive.fileCount, 1)
+    try assertEqual(dupResult.diagnostics.readerOpenCount, 1)
+    try assertEqual(dupResult.diagnostics.rewindCount, 0)
+
+    // 6. Archive with .jsonl + symlink discards speculative preview and falls back to archive tree
+    let symSrc = tempDir.appendingPathComponent("sym_tar", isDirectory: true)
+    try FileManager.default.createDirectory(at: symSrc, withIntermediateDirectories: true)
+    try Data(jsonlBody.utf8).write(to: symSrc.appendingPathComponent("01_data.jsonl"))
+    try FileManager.default.createSymbolicLink(
+        atPath: symSrc.appendingPathComponent("02_link").path,
+        withDestinationPath: "01_data.jsonl"
+    )
+    try runShell("cd '\(quoted)/sym_tar' && tar -czf ../jsonl_with_symlink.tar.gz 01_data.jsonl 02_link")
+
+    let symResult = try ArchiveReader.loadWithDiagnostics(
+        url: tempDir.appendingPathComponent("jsonl_with_symlink.tar.gz"),
+        config: effective
+    )
+    guard case .archive(let symArchive) = symResult.content else {
+        throw TestFailure(description: "archive containing .jsonl + symlink should return archive tree")
+    }
+    try assertEqual(symArchive.fileCount, 2)
+    try assertEqual(symResult.diagnostics.readerOpenCount, 1)
+    try assertEqual(symResult.diagnostics.rewindCount, 0)
+
+    // 7. Entry limit reached on 2-file archive starting with .csv falls back to archive tree
+    let capSrc = tempDir.appendingPathComponent("cap_csv", isDirectory: true)
+    try FileManager.default.createDirectory(at: capSrc, withIntermediateDirectories: true)
+    try Data("a,b\n1,2\n".utf8).write(to: capSrc.appendingPathComponent("01_first.csv"))
+    try Data("extra".utf8).write(to: capSrc.appendingPathComponent("02_second.txt"))
+    try runShell("cd '\(quoted)/cap_csv' && zip -q ../cap_csv.zip 01_first.csv 02_second.txt")
+
+    let capResult = try ArchiveReader.loadWithDiagnostics(
+        url: tempDir.appendingPathComponent("cap_csv.zip"),
+        config: effective,
+        limits: ArchiveScanLimits(maxEntries: 1)
+    )
+    guard case .archive(let capArchive) = capResult.content else {
+        throw TestFailure(description: "archive hitting maxEntries should fall back to archive tree")
+    }
+    try assertTrue(capArchive.stoppedByEntryLimit, "should report stoppedByEntryLimit")
+    try assertEqual(capArchive.fileCount, 1)
+    try assertEqual(capResult.diagnostics.readerOpenCount, 1)
+    try assertEqual(capResult.diagnostics.rewindCount, 0)
+}
+
 func testPreviewSizeEstimatorContentHuggingAndBounds() throws {
     let config = SpaceViewerConfig.default.effective()
 
@@ -979,6 +1170,7 @@ let cases: [(String, () throws -> Void)] = [
     ("testArchiveReaderSingleCompressedStreamsAndEdgeCases", testArchiveReaderSingleCompressedStreamsAndEdgeCases),
     ("testCSVParserQuotesGBKAndLimits", testCSVParserQuotesGBKAndLimits),
     ("testArchiveSingleFileJSONLZipAndCSVZip", testArchiveSingleFileJSONLZipAndCSVZip),
+    ("testArchiveSinglePassDirectPreviewAndScanBudget", testArchiveSinglePassDirectPreviewAndScanBudget),
     ("testPreviewSizeEstimatorContentHuggingAndBounds", testPreviewSizeEstimatorContentHuggingAndBounds)
 ]
 

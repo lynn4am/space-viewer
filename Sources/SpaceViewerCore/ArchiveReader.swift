@@ -134,6 +134,28 @@ public enum ArchivePreviewContent: Sendable {
     case csv(CSVPreviewData)
 }
 
+public struct ArchiveScanDiagnostics: Sendable, Equatable {
+    public let readerOpenCount: Int
+    public let rewindCount: Int
+    public let totalBytesRead: Int64
+    public let stoppedByScanBudget: Bool
+    public let stoppedByEntryLimit: Bool
+
+    public init(
+        readerOpenCount: Int,
+        rewindCount: Int,
+        totalBytesRead: Int64,
+        stoppedByScanBudget: Bool,
+        stoppedByEntryLimit: Bool
+    ) {
+        self.readerOpenCount = readerOpenCount
+        self.rewindCount = rewindCount
+        self.totalBytesRead = totalBytesRead
+        self.stoppedByScanBudget = stoppedByScanBudget
+        self.stoppedByEntryLimit = stoppedByEntryLimit
+    }
+}
+
 public enum ArchiveReadError: LocalizedError, Equatable {
     case libraryUnavailable
     case cannotOpenFile(String)
@@ -612,6 +634,14 @@ public enum ArchiveReader {
         config: EffectivePreviewConfig = SpaceViewerConfig.default.effective(),
         limits: ArchiveScanLimits = .default
     ) throws -> ArchivePreviewContent {
+        try loadWithDiagnostics(url: url, config: config, limits: limits).content
+    }
+
+    public static func loadWithDiagnostics(
+        url: URL,
+        config: EffectivePreviewConfig = SpaceViewerConfig.default.effective(),
+        limits: ArchiveScanLimits = .default
+    ) throws -> (content: ArchivePreviewContent, diagnostics: ArchiveScanDiagnostics) {
         guard let lib = LibArchiveLibrary.shared else {
             throw ArchiveReadError.libraryUnavailable
         }
@@ -633,22 +663,31 @@ public enum ArchiveReader {
         let fileName = url.lastPathComponent
 
         if fileSize == 0 {
-            return .archive(
-                ArchivePreviewData(
-                    fileName: fileName,
-                    formatName: "",
-                    totalArchiveSize: 0,
-                    nodes: [],
-                    fileCount: 0,
-                    folderCount: 0,
-                    encryptedFileCount: 0,
-                    allEntriesEncrypted: false,
-                    isHeaderEncrypted: false,
-                    filteredNoiseCount: 0,
-                    stoppedByEntryLimit: false,
+            return (
+                .archive(
+                    ArchivePreviewData(
+                        fileName: fileName,
+                        formatName: "",
+                        totalArchiveSize: 0,
+                        nodes: [],
+                        fileCount: 0,
+                        folderCount: 0,
+                        encryptedFileCount: 0,
+                        allEntriesEncrypted: false,
+                        isHeaderEncrypted: false,
+                        filteredNoiseCount: 0,
+                        stoppedByEntryLimit: false,
+                        stoppedByScanBudget: false,
+                        bytesScanned: 0,
+                        singleStreamFilter: nil
+                    )
+                ),
+                ArchiveScanDiagnostics(
+                    readerOpenCount: 0,
+                    rewindCount: 0,
+                    totalBytesRead: 0,
                     stoppedByScanBudget: false,
-                    bytesScanned: 0,
-                    singleStreamFilter: nil
+                    stoppedByEntryLimit: false
                 )
             )
         }
@@ -685,29 +724,49 @@ public enum ArchiveReader {
         _ = lib.setSkipCallback(archive, boundedSkipCallback)
         _ = lib.setCallbackData(archive, Unmanaged.passUnretained(ctx).toOpaque())
 
+        let readerOpenCount = 1
         let openRC = lib.readOpen1(archive)
         if openRC != LibArchiveLibrary.archiveOK && openRC != LibArchiveLibrary.archiveWarn {
             let err = currentErrorString(lib, archive)
+            let totalRead = ctx.probeBytesRead + ctx.scanBytesRead
             if isEncryptionError(err) || lib.hasEncryptedEntries(archive) > 0 {
-                return .archive(makeHeaderEncryptedData(fileName: fileName, totalSize: fileSize, bytesScanned: ctx.probeBytesRead))
+                return (
+                    .archive(makeHeaderEncryptedData(fileName: fileName, totalSize: fileSize, bytesScanned: ctx.probeBytesRead)),
+                    ArchiveScanDiagnostics(
+                        readerOpenCount: readerOpenCount,
+                        rewindCount: 0,
+                        totalBytesRead: totalRead,
+                        stoppedByScanBudget: ctx.stoppedByBudget,
+                        stoppedByEntryLimit: false
+                    )
+                )
             }
             if ctx.stoppedByBudget {
-                return .archive(
-                    ArchivePreviewData(
-                        fileName: fileName,
-                        formatName: "",
-                        totalArchiveSize: fileSize,
-                        nodes: [],
-                        fileCount: 0,
-                        folderCount: 0,
-                        encryptedFileCount: 0,
-                        allEntriesEncrypted: false,
-                        isHeaderEncrypted: false,
-                        filteredNoiseCount: 0,
-                        stoppedByEntryLimit: false,
+                return (
+                    .archive(
+                        ArchivePreviewData(
+                            fileName: fileName,
+                            formatName: "",
+                            totalArchiveSize: fileSize,
+                            nodes: [],
+                            fileCount: 0,
+                            folderCount: 0,
+                            encryptedFileCount: 0,
+                            allEntriesEncrypted: false,
+                            isHeaderEncrypted: false,
+                            filteredNoiseCount: 0,
+                            stoppedByEntryLimit: false,
+                            stoppedByScanBudget: true,
+                            bytesScanned: ctx.probeBytesRead,
+                            singleStreamFilter: nil
+                        )
+                    ),
+                    ArchiveScanDiagnostics(
+                        readerOpenCount: readerOpenCount,
+                        rewindCount: 0,
+                        totalBytesRead: totalRead,
                         stoppedByScanBudget: true,
-                        bytesScanned: ctx.probeBytesRead,
-                        singleStreamFilter: nil
+                        stoppedByEntryLimit: false
                     )
                 )
             }
@@ -719,14 +778,30 @@ public enum ArchiveReader {
 
         var rawEntries: [ArchiveRawEntry] = []
         rawEntries.reserveCapacity(min(limits.maxEntries, 256))
-        var fileHeaderIndexByPath: [String: Int] = [:]
 
         var filteredNoiseCount = 0
         var stoppedByEntryLimit = false
         var stoppedByScanBudget = false
         var headerEncrypted = false
+        var reachedEOF = false
         var detectedFormat = ""
         var detectedFilter = ""
+
+        // Speculative single-pass preview buffer: stream only the bounded head of the first
+        // eligible unencrypted regular .jsonl/.csv/.tsv file during Pass 1, and discard it
+        // immediately if any second file, symlink, encrypted entry, duplicate path, or scan
+        // limit appears while scanning the remaining headers.
+        var speculativePreview: ArchivePreviewContent?
+        var speculativePreviewPath: String?
+        var speculativeEligible = true
+        var seenNormalizedPaths: Set<String> = []
+
+        func discardSpeculativePreview() {
+            speculativePreview = nil
+            speculativePreviewPath = nil
+            speculativeEligible = false
+            seenNormalizedPaths.removeAll()
+        }
 
         let maxRawHeaders = max(limits.maxEntries * 8, limits.maxEntries + 4_000)
         var rawHeaderCount = 0
@@ -736,21 +811,30 @@ public enum ArchiveReader {
             let rc = lib.readNextHeader(archive, &entryPtr)
 
             if rc == LibArchiveLibrary.archiveEOF {
+                if ctx.stoppedByBudget {
+                    stoppedByScanBudget = true
+                    discardSpeculativePreview()
+                } else {
+                    reachedEOF = true
+                }
                 break
             }
 
             if rc != LibArchiveLibrary.archiveOK && rc != LibArchiveLibrary.archiveWarn {
                 if ctx.stoppedByBudget {
                     stoppedByScanBudget = true
+                    discardSpeculativePreview()
                     break
                 }
                 let err = currentErrorString(lib, archive)
                 if rawEntries.isEmpty && (isEncryptionError(err) || lib.hasEncryptedEntries(archive) > 0) {
                     headerEncrypted = true
+                    discardSpeculativePreview()
                     break
                 }
                 if !rawEntries.isEmpty {
                     // Partial entries already recovered before error/EOF
+                    discardSpeculativePreview()
                     break
                 }
                 throw ArchiveReadError.corruptedArchive(err)
@@ -767,7 +851,7 @@ public enum ArchiveReader {
                     if detectedFilter.isEmpty || detectedFilter == "none" {
                         throw ArchiveReadError.unrecognizedFormat
                     }
-                    return try handleSingleCompressedStream(
+                    let streamContent = try handleSingleCompressedStream(
                         lib: lib,
                         archive: archive,
                         entry: entry,
@@ -776,6 +860,16 @@ public enum ArchiveReader {
                         filterName: detectedFilter,
                         totalArchiveSize: fileSize,
                         config: config
+                    )
+                    return (
+                        streamContent,
+                        ArchiveScanDiagnostics(
+                            readerOpenCount: readerOpenCount,
+                            rewindCount: 0,
+                            totalBytesRead: ctx.probeBytesRead + ctx.scanBytesRead,
+                            stoppedByScanBudget: ctx.stoppedByBudget,
+                            stoppedByEntryLimit: false
+                        )
                     )
                 }
             }
@@ -792,6 +886,7 @@ public enum ArchiveReader {
 
             if rawEntries.count >= limits.maxEntries {
                 stoppedByEntryLimit = true
+                discardSpeculativePreview()
                 break
             }
 
@@ -821,10 +916,6 @@ public enum ArchiveReader {
                 lib.entryIsDataEncrypted(entry) != 0 ||
                 lib.entryIsMetadataEncrypted(entry) != 0
 
-            if case .file = kind {
-                fileHeaderIndexByPath[components.joined(separator: "/")] = rawHeaderCount
-            }
-
             rawEntries.append(
                 ArchiveRawEntry(
                     path: path,
@@ -833,57 +924,114 @@ public enum ArchiveReader {
                     isEncrypted: encrypted
                 )
             )
+
+            if speculativeEligible || speculativePreview != nil {
+                let normalizedPath = components.joined(separator: "/")
+                let isDuplicatePath = !seenNormalizedPaths.insert(normalizedPath).inserted
+
+                if encrypted {
+                    discardSpeculativePreview()
+                } else {
+                    switch kind {
+                    case .directory:
+                        if isDuplicatePath && speculativePreviewPath == normalizedPath {
+                            discardSpeculativePreview()
+                        }
+                    case .symlink:
+                        discardSpeculativePreview()
+                    case .file:
+                        if speculativePreview != nil || !speculativeEligible || isDuplicatePath {
+                            discardSpeculativePreview()
+                        } else {
+                            speculativeEligible = false
+                            if let targetKind = inlineTargetKind(for: components[components.count - 1]) {
+                                let displaySize = size ?? fileSize
+                                let sizeLabel = size != nil ? "uncompressed" : "archive"
+                                let preview = readInlinePreviewFromCurrentEntry(
+                                    lib: lib,
+                                    archive: archive,
+                                    ctx: ctx,
+                                    targetKind: targetKind,
+                                    fileName: fileName,
+                                    streamTotalSize: displaySize,
+                                    displayTotalSize: displaySize,
+                                    totalSizeLabel: sizeLabel,
+                                    sourceDescription: "From archive: \(normalizedPath)",
+                                    config: config,
+                                    fallbackToNilOnReadError: true
+                                )
+                                if let preview, !ctx.stoppedByBudget {
+                                    speculativePreview = preview
+                                    speculativePreviewPath = normalizedPath
+                                } else {
+                                    seenNormalizedPaths.removeAll()
+                                }
+                            } else {
+                                seenNormalizedPaths.removeAll()
+                            }
+                        }
+                    }
+                }
+            }
+
+            if ctx.stoppedByBudget {
+                stoppedByScanBudget = true
+                discardSpeculativePreview()
+                break
+            }
         }
 
+        let diagnostics = ArchiveScanDiagnostics(
+            readerOpenCount: readerOpenCount,
+            rewindCount: 0,
+            totalBytesRead: ctx.probeBytesRead + ctx.scanBytesRead,
+            stoppedByScanBudget: stoppedByScanBudget,
+            stoppedByEntryLimit: stoppedByEntryLimit
+        )
+
         if headerEncrypted {
-            return .archive(makeHeaderEncryptedData(fileName: fileName, totalSize: fileSize, bytesScanned: ctx.scanBytesRead))
+            return (
+                .archive(makeHeaderEncryptedData(fileName: fileName, totalSize: fileSize, bytesScanned: ctx.scanBytesRead)),
+                diagnostics
+            )
         }
 
         let built = ArchiveTreeBuilder.buildTree(from: rawEntries)
 
         // Single-effective-file direct preview: when an unencrypted archive (after filtering Finder noise)
-        // contains exactly one .jsonl / .csv / .tsv file (at root or inside single wrapper folder(s)),
-        // stream-extract only its head and render directly instead of forcing an extra tree step.
+        // contains exactly one .jsonl / .csv / .tsv file (at root or inside single wrapper folder(s))
+        // and no scan limit was hit, return the head buffered during Pass 1 without a second open/rewind.
         if !stoppedByEntryLimit,
            !stoppedByScanBudget,
+           reachedEOF,
            built.fileCount == 1,
            built.encryptedFileCount == 0,
            let single = findSingleUnwrappedFile(in: built.nodes),
-           let targetKind = inlineTargetKind(for: single.node.name),
-           let targetHeaderIndex = fileHeaderIndexByPath[single.normalizedPath] {
-            if let direct = extractSingleEntryPreview(
-                lib: lib,
-                fd: fd,
-                fileSize: fileSize,
-                targetHeaderIndex: targetHeaderIndex,
-                entryPath: single.normalizedPath,
-                entrySize: single.node.size,
-                targetKind: targetKind,
-                archiveFileName: fileName,
-                config: config,
-                limits: limits
-            ) {
-                return direct
-            }
+           speculativePreviewPath == single.normalizedPath,
+           let direct = speculativePreview {
+            return (direct, diagnostics)
         }
 
-        return .archive(
-            ArchivePreviewData(
-                fileName: fileName,
-                formatName: friendlyFormatLabel(format: detectedFormat, filter: detectedFilter),
-                totalArchiveSize: fileSize,
-                nodes: built.nodes,
-                fileCount: built.fileCount,
-                folderCount: built.folderCount,
-                encryptedFileCount: built.encryptedFileCount,
-                allEntriesEncrypted: built.allEntriesEncrypted,
-                isHeaderEncrypted: false,
-                filteredNoiseCount: filteredNoiseCount,
-                stoppedByEntryLimit: stoppedByEntryLimit,
-                stoppedByScanBudget: stoppedByScanBudget,
-                bytesScanned: ctx.scanBytesRead > 0 ? ctx.scanBytesRead : ctx.probeBytesRead,
-                singleStreamFilter: nil
-            )
+        return (
+            .archive(
+                ArchivePreviewData(
+                    fileName: fileName,
+                    formatName: friendlyFormatLabel(format: detectedFormat, filter: detectedFilter),
+                    totalArchiveSize: fileSize,
+                    nodes: built.nodes,
+                    fileCount: built.fileCount,
+                    folderCount: built.folderCount,
+                    encryptedFileCount: built.encryptedFileCount,
+                    allEntriesEncrypted: built.allEntriesEncrypted,
+                    isHeaderEncrypted: false,
+                    filteredNoiseCount: filteredNoiseCount,
+                    stoppedByEntryLimit: stoppedByEntryLimit,
+                    stoppedByScanBudget: stoppedByScanBudget,
+                    bytesScanned: ctx.scanBytesRead > 0 ? ctx.scanBytesRead : ctx.probeBytesRead,
+                    singleStreamFilter: nil
+                )
+            ),
+            diagnostics
         )
     }
 
@@ -922,85 +1070,6 @@ public enum ArchiveReader {
         guard case .file = leaf.kind, !leaf.isEncrypted else { return nil }
         parts.append(leaf.name)
         return (parts.joined(separator: "/"), leaf)
-    }
-
-    private static func extractSingleEntryPreview(
-        lib: LibArchiveLibrary,
-        fd: Int32,
-        fileSize: UInt64,
-        targetHeaderIndex: Int,
-        entryPath: String,
-        entrySize: UInt64?,
-        targetKind: InlineTargetKind,
-        archiveFileName: String,
-        config: EffectivePreviewConfig,
-        limits: ArchiveScanLimits
-    ) -> ArchivePreviewContent? {
-        guard Darwin.lseek(fd, 0, SEEK_SET) == 0 else { return nil }
-        guard let archive = lib.readNew() else { return nil }
-        defer { _ = lib.readFree(archive) }
-
-        _ = lib.supportFormatZip(archive)
-        _ = lib.supportFormat7zip(archive)
-        _ = lib.supportFormatTar(archive)
-        _ = lib.supportFormatEmpty(archive)
-        _ = lib.supportFormatRaw(archive)
-
-        _ = lib.supportFilterGzip(archive)
-        _ = lib.supportFilterBzip2(archive)
-        _ = lib.supportFilterXZ(archive)
-        _ = lib.supportFilterLZMA(archive)
-        _ = lib.supportFilterCompress(archive)
-        _ = lib.setOptions(archive, "zip:!mac-ext")
-
-        let ctx = BoundedReadContext(
-            fd: fd,
-            fileSize: Int64(fileSize),
-            maxScanBytes: limits.maxScanBytes,
-            maxDurationSeconds: limits.maxScanDurationSeconds
-        )
-
-        return withExtendedLifetime(ctx) {
-            _ = lib.setReadCallback(archive, boundedReadCallback)
-            _ = lib.setSeekCallback(archive, boundedSeekCallback)
-            _ = lib.setSkipCallback(archive, boundedSkipCallback)
-            _ = lib.setCallbackData(archive, Unmanaged.passUnretained(ctx).toOpaque())
-
-            let openRC = lib.readOpen1(archive)
-            guard openRC == LibArchiveLibrary.archiveOK || openRC == LibArchiveLibrary.archiveWarn else {
-                return nil
-            }
-            ctx.enforceBudget = true
-
-            var currentHeaderIndex = 0
-            while currentHeaderIndex < targetHeaderIndex {
-                var entryPtr: OpaquePointer?
-                let rc = lib.readNextHeader(archive, &entryPtr)
-                guard rc == LibArchiveLibrary.archiveOK || rc == LibArchiveLibrary.archiveWarn,
-                      entryPtr != nil else {
-                    return nil
-                }
-                currentHeaderIndex += 1
-            }
-
-            let sourceDesc = "From archive: \(entryPath)"
-            let displaySize = entrySize ?? fileSize
-            let sizeLabel = entrySize != nil ? "uncompressed" : "archive"
-
-            return readInlinePreviewFromCurrentEntry(
-                lib: lib,
-                archive: archive,
-                ctx: ctx,
-                targetKind: targetKind,
-                fileName: archiveFileName,
-                streamTotalSize: displaySize,
-                displayTotalSize: displaySize,
-                totalSizeLabel: sizeLabel,
-                sourceDescription: sourceDesc,
-                config: config,
-                fallbackToNilOnReadError: true
-            )
-        }
     }
 
     private static func readInlinePreviewFromCurrentEntry(
