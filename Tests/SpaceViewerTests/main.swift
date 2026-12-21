@@ -305,6 +305,111 @@ func testMarkdownHTMLSanitizationAndTruncatedFenceHealing() throws {
     try assertTrue(html.contains("Showing first 64 KB"), "should show subtle truncation footnote")
 }
 
+func testMarkdownLinkSchemeAllowlist() throws {
+    let md = """
+    Allowed: [HTTPS](https://apple.com), [UpperHTTPS](HTTPS://APPLE.COM/docs), [HTTP](http://example.com), [Mail](mailto:user@example.com), [Section](#section).
+
+    Blocked: [SMB](smb://attacker.example/share), [UpperSMB](SMB://attacker.example/share), [File](file:///etc/passwd), [Shortcuts](shortcuts://run-shortcut?name=Exploit), [SSH](ssh://user@example.com), [Prefs](x-apple.systempreferences:com.apple.preference.security), [JS](javascript:alert(1)), [VBS](vbscript:msgbox(1)), [Data](data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==), [ProtoRel](//example.com/path), [RelPath](../secret), [AbsPath](/etc/passwd).
+    """
+
+    let parsed = MarkdownFormatter.render(markdown: md, fileName: "links.md")
+    let html = HTMLRenderer.renderMarkdown(parsed, config: SpaceViewerConfig.default.effective())
+
+    try assertTrue(html.contains("<a href=\"https://apple.com\">HTTPS</a>"), "should allow https links")
+    try assertTrue(html.contains("<a href=\"HTTPS://APPLE.COM/docs\">UpperHTTPS</a>"), "should allow mixed-case https links")
+    try assertTrue(html.contains("<a href=\"http://example.com\">HTTP</a>"), "should allow http links")
+    try assertTrue(html.contains("<a href=\"mailto:user@example.com\">Mail</a>"), "should allow mailto links")
+    try assertTrue(html.contains("<a href=\"#section\">Section</a>"), "should allow fragment-only # links")
+
+    let blockedTargets = [
+        "smb://",
+        "SMB://",
+        "file://",
+        "shortcuts://",
+        "ssh://",
+        "x-apple.systempreferences:",
+        "javascript:",
+        "vbscript:",
+        "data:text/html",
+        "//example.com/path",
+        "../secret",
+        "/etc/passwd"
+    ]
+    for target in blockedTargets {
+        try assertTrue(!html.contains(target), "should strip disallowed link target \(target)")
+    }
+
+    let preservedLabels = [
+        "SMB", "UpperSMB", "File", "Shortcuts", "SSH", "Prefs",
+        "JS", "VBS", "Data", "ProtoRel", "RelPath", "AbsPath"
+    ]
+    for label in preservedLabels {
+        try assertTrue(html.contains(label), "should preserve plain text label \(label) for rejected link")
+        try assertTrue(!html.contains(">\(label)</a>"), "should not wrap rejected link label \(label) in anchor tag")
+    }
+}
+
+func testMarkdownHTMLCommentStrippingEdgeCasesAndLinearTime() throws {
+    let adjacentMD = """
+    <div>before<!-- first --><!-- second -->middle<!----><!---->after</div>
+    """
+    let adjacentParsed = MarkdownFormatter.render(markdown: adjacentMD, fileName: "adjacent-comments.md")
+    try assertTrue(
+        adjacentParsed.bodyHTML.contains("&lt;div&gt;beforemiddleafter&lt;/div&gt;"),
+        "should strip multiple adjacent HTML comments while preserving surrounding text"
+    )
+    try assertTrue(!adjacentParsed.bodyHTML.contains("first"), "should remove first adjacent comment")
+    try assertTrue(!adjacentParsed.bodyHTML.contains("second"), "should remove second adjacent comment")
+    try assertTrue(!adjacentParsed.bodyHTML.contains("&lt;!--"), "should not leave comment delimiters")
+
+    let unclosedInlineBlockMD = """
+    <div>visible<!-- trailing unclosed comment without end
+    """
+    let unclosedBlockParsed = MarkdownFormatter.render(markdown: unclosedInlineBlockMD, fileName: "unclosed-block.md")
+    try assertTrue(
+        unclosedBlockParsed.bodyHTML.contains("&lt;div&gt;visible"),
+        "should preserve content before unclosed HTML comment"
+    )
+    try assertTrue(
+        !unclosedBlockParsed.bodyHTML.contains("trailing unclosed"),
+        "should truncate unclosed trailing HTML comment to end of block"
+    )
+
+    let standaloneUnclosedMD = """
+    Visible paragraph
+
+    <!-- standalone unclosed comment at EOF
+    """
+    let standaloneParsed = MarkdownFormatter.render(markdown: standaloneUnclosedMD, fileName: "unclosed-eof.md")
+    try assertTrue(
+        standaloneParsed.bodyHTML.contains("Visible paragraph"),
+        "should preserve preceding markdown content before standalone unclosed comment"
+    )
+    try assertTrue(
+        !standaloneParsed.bodyHTML.contains("standalone unclosed"),
+        "should strip standalone unclosed HTML comment"
+    )
+
+    let prefix = String(repeating: "a", count: 100_000)
+    let comments = String(repeating: "<!---->", count: 50_000)
+    let largeMD = "<div>\(prefix)\(comments)</div>\n"
+    try assertTrue(largeMD.utf8.count < 512 * 1024, "test payload should stay under 512 KB default cap")
+
+    let startTime = CFAbsoluteTimeGetCurrent()
+    let largeParsed = MarkdownFormatter.render(markdown: largeMD, fileName: "many-comments.md")
+    let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+
+    try assertTrue(
+        largeParsed.bodyHTML.contains("&lt;div&gt;\(prefix)&lt;/div&gt;"),
+        "should strip all 50,000 comments and preserve surrounding block content"
+    )
+    try assertTrue(!largeParsed.bodyHTML.contains("&lt;!--"), "should not leave any HTML comments behind")
+    try assertTrue(
+        elapsed < 5.0,
+        "should strip 50,000 HTML comments in linear time (took \(String(format: "%.3f", elapsed))s)"
+    )
+}
+
 func runShell(_ command: String) throws {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -587,6 +692,102 @@ func testArchiveReaderBoundedLimitsAndStreamBudget() throws {
     try assertEqual(budgetedData.fileCount, 1, "should keep first entry discovered before hitting budget")
     let budgetHTML = HTMLRenderer.renderArchive(budgetedData)
     try assertTrue(budgetHTML.contains("Scanned first"), "should show compressed-stream scan cap footnote")
+
+    // 3. Highly compressed zero-filled streaming archive (decompression bomb) hits decompressed byte budget
+    let bombDir = tempDir.appendingPathComponent("bombtar", isDirectory: true)
+    try FileManager.default.createDirectory(at: bombDir, withIntermediateDirectories: true)
+    try Data(count: 4 * 1024 * 1024).write(to: bombDir.appendingPathComponent("01_zeros.bin"))
+    try Data("after".utf8).write(to: bombDir.appendingPathComponent("02_after.txt"))
+    let quotedBomb = bombDir.path.replacingOccurrences(of: "'", with: "'\\''")
+    try runShell("cd '\(quotedBomb)' && tar -czf ../bomb.tar.gz 01_zeros.bin 02_after.txt")
+
+    let bombStartNs = DispatchTime.now().uptimeNanoseconds
+    let bombResult = try ArchiveReader.load(
+        url: tempDir.appendingPathComponent("bomb.tar.gz"),
+        limits: ArchiveScanLimits(
+            maxEntries: 100,
+            maxScanBytes: 16 * 1024 * 1024,
+            maxDecompressedScanBytes: 128 * 1024,
+            maxScanDurationSeconds: 1.0
+        )
+    )
+    let bombElapsedSec = Double(DispatchTime.now().uptimeNanoseconds - bombStartNs) / 1_000_000_000.0
+    try assertTrue(bombElapsedSec < 1.0, "decompression bomb scan should finish within time budget (took \(bombElapsedSec)s)")
+    guard case .archive(let bombData) = bombResult else {
+        throw TestFailure(description: "bomb.tar.gz should decode as archive")
+    }
+    try assertTrue(bombData.stoppedByScanBudget, "highly compressed archive should stop by decompressed scan budget")
+    try assertEqual(bombData.fileCount, 1, "should retain first entry discovered before exceeding decompressed budget")
+    try assertEqual(bombData.nodes.first?.name, "01_zeros.bin")
+    let bombHTML = HTMLRenderer.renderArchive(bombData)
+    try assertTrue(bombHTML.contains("Scanned first"), "should show scan budget footnote after decompressed cap")
+
+    // 3b. Exact decompressed budget boundary must not falsely flag stoppedByScanBudget
+    let exactBudgetDir = tempDir.appendingPathComponent("exact_budget_tar", isDirectory: true)
+    try FileManager.default.createDirectory(at: exactBudgetDir, withIntermediateDirectories: true)
+    try Data(count: 128 * 1024).write(to: exactBudgetDir.appendingPathComponent("01_exact.bin"))
+    try Data().write(to: exactBudgetDir.appendingPathComponent("02_empty.txt"))
+    let quotedExact = exactBudgetDir.path.replacingOccurrences(of: "'", with: "'\\''")
+    try runShell("cd '\(quotedExact)' && tar -czf ../exact_budget.tar.gz 01_exact.bin 02_empty.txt")
+
+    let exactBudgetResult = try ArchiveReader.load(
+        url: tempDir.appendingPathComponent("exact_budget.tar.gz"),
+        limits: ArchiveScanLimits(
+            maxEntries: 100,
+            maxScanBytes: 16 * 1024 * 1024,
+            maxDecompressedScanBytes: 128 * 1024,
+            maxScanDurationSeconds: 1.0
+        )
+    )
+    guard case .archive(let exactBudgetData) = exactBudgetResult else {
+        throw TestFailure(description: "exact_budget.tar.gz should decode as archive")
+    }
+    try assertTrue(!exactBudgetData.stoppedByScanBudget, "entry finishing at exact decompressed byte budget should not report truncation")
+    try assertEqual(exactBudgetData.fileCount, 2, "should include trailing empty entry after exact-budget entry")
+
+    // 4. Second pass (extractSingleEntryPreview) with a large highly compressed noise entry before a .jsonl entry
+    let noiseBombDir = tempDir.appendingPathComponent("noise_bomb_tar", isDirectory: true)
+    try FileManager.default.createDirectory(at: noiseBombDir, withIntermediateDirectories: true)
+    try Data(count: 300 * 1024).write(to: noiseBombDir.appendingPathComponent(".DS_Store"))
+    try Data("{\"id\":1,\"msg\":\"hello\"}\n".utf8).write(to: noiseBombDir.appendingPathComponent("events.jsonl"))
+    let quotedNoiseBomb = noiseBombDir.path.replacingOccurrences(of: "'", with: "'\\''")
+    try runShell("cd '\(quotedNoiseBomb)' && tar -czf ../noise_bomb.tar.gz .DS_Store events.jsonl")
+
+    let effective = SpaceViewerConfig(maxLines: 10, maxSizeKB: 64).effective()
+    let pass2StartNs = DispatchTime.now().uptimeNanoseconds
+    let pass2Budgeted = try ArchiveReader.load(
+        url: tempDir.appendingPathComponent("noise_bomb.tar.gz"),
+        config: effective,
+        limits: ArchiveScanLimits(
+            maxEntries: 100,
+            maxScanBytes: 16 * 1024 * 1024,
+            maxDecompressedScanBytes: 400 * 1024,
+            maxScanDurationSeconds: 1.0
+        )
+    )
+    let pass2ElapsedSec = Double(DispatchTime.now().uptimeNanoseconds - pass2StartNs) / 1_000_000_000.0
+    try assertTrue(pass2ElapsedSec < 1.0, "second-pass preview extraction should stay within time budget (took \(pass2ElapsedSec)s)")
+    guard case .archive(let fallbackData) = pass2Budgeted else {
+        throw TestFailure(description: "noise_bomb.tar.gz should fall back to archive view when second pass exceeds decompressed budget")
+    }
+    try assertEqual(fallbackData.fileCount, 1, "archive fallback should retain the single visible jsonl entry")
+    try assertEqual(fallbackData.nodes.first?.name, "events.jsonl")
+    try assertEqual(fallbackData.filteredNoiseCount, 1)
+
+    let pass2WithinBudget = try ArchiveReader.load(
+        url: tempDir.appendingPathComponent("noise_bomb.tar.gz"),
+        config: effective,
+        limits: ArchiveScanLimits(
+            maxEntries: 100,
+            maxScanBytes: 16 * 1024 * 1024,
+            maxDecompressedScanBytes: 1024 * 1024,
+            maxScanDurationSeconds: 1.0
+        )
+    )
+    guard case .jsonl(let inlineJSONL) = pass2WithinBudget else {
+        throw TestFailure(description: "noise_bomb.tar.gz should render inline JSONL when both passes fit within decompressed budget")
+    }
+    try assertEqual(inlineJSONL.records.count, 1)
 }
 
 func testArchiveReaderSingleCompressedStreamsAndEdgeCases() throws {
@@ -706,6 +907,104 @@ func testCSVParserQuotesGBKAndLimits() throws {
     try assertEqual(gbkParsed.rows[0].map(\CSVCell.displayText), ["18", "陈琴", "整数智能"])
     let gbkHTML = HTMLRenderer.renderCSV(gbkParsed, config: config)
     try assertTrue(gbkHTML.contains("GB18030/GBK"), "should show encoding in footnote when non-UTF-8")
+
+    // UTF-8 BOM with truncated multi-byte UTF-8 tail (zero-copy slice + trimIncompleteUTF8Tail + tail row drop)
+    var bomTruncatedData = Data([0xEF, 0xBB, 0xBF])
+    bomTruncatedData.append(Data("列1,列2\n甲,完整\n乙,".utf8))
+    // Append first 2 bytes of 3-byte UTF-8 character '中' (0xE4 0xB8 0xAD)
+    bomTruncatedData.append(contentsOf: [0xE4, 0xB8])
+    let bomTruncatedHead = HeadBytesResult(
+        data: bomTruncatedData,
+        totalFileSize: 4096,
+        bytesRead: bomTruncatedData.count,
+        truncatedBySizeLimit: true
+    )
+    let bomTruncatedParsed = CSVParser.parse(
+        head: bomTruncatedHead,
+        fileName: "bom_truncated.csv",
+        config: SpaceViewerConfig(maxLines: 10, maxSizeKB: 64).effective()
+    )
+    try assertEqual(bomTruncatedParsed.encodingName, "UTF-8")
+    try assertEqual(bomTruncatedParsed.headers?.map(\CSVCell.displayText), ["列1", "列2"])
+    try assertEqual(bomTruncatedParsed.rows.count, 1, "incomplete trailing row after BOM slice trim should be dropped")
+    try assertEqual(bomTruncatedParsed.rows[0].map(\CSVCell.displayText), ["甲", "完整"])
+    try assertTrue(bomTruncatedParsed.stoppedBySizeLimit, "should report size-limit truncation")
+
+    // CRLF newlines, escaped quotes, trailing CR, and exact maxRows boundary
+    let crlfCSV = "id,note\r\n1,\"say \"\"hi\"\"\r\nline2\"\r\n2,tail\r"
+    let crlfHead = HeadBytesResult(
+        data: Data(crlfCSV.utf8),
+        totalFileSize: UInt64(crlfCSV.utf8.count),
+        bytesRead: crlfCSV.utf8.count,
+        truncatedBySizeLimit: false
+    )
+    let exactTwoConfig = SpaceViewerConfig(maxLines: 2, maxSizeKB: 64).effective()
+    let crlfParsed = CSVParser.parse(head: crlfHead, fileName: "crlf.csv", config: exactTwoConfig)
+    try assertEqual(crlfParsed.headers?.map(\CSVCell.displayText), ["id", "note"])
+    try assertEqual(crlfParsed.rows.count, 2)
+    try assertEqual(crlfParsed.rows[0][1].displayText, "say \"hi\"\r\nline2")
+    try assertEqual(crlfParsed.rows[1].map(\CSVCell.displayText), ["2", "tail"])
+    try assertTrue(!crlfParsed.stoppedByLineLimit, "exact maxRows ending with trailing CR should not set stoppedByLineLimit")
+
+    let exactNoTrailingNewlineCSV = "id,note\r\n1,one\r\n2,two"
+    let exactNoNLHead = HeadBytesResult(
+        data: Data(exactNoTrailingNewlineCSV.utf8),
+        totalFileSize: UInt64(exactNoTrailingNewlineCSV.utf8.count),
+        bytesRead: exactNoTrailingNewlineCSV.utf8.count,
+        truncatedBySizeLimit: false
+    )
+    let exactNoNLParsed = CSVParser.parse(head: exactNoNLHead, fileName: "exact.csv", config: exactTwoConfig)
+    try assertEqual(exactNoNLParsed.rows.count, 2)
+    try assertTrue(!exactNoNLParsed.stoppedByLineLimit, "exact maxRows without trailing newline should not set stoppedByLineLimit")
+
+    // Multi-byte CJK + emoji grapheme-safe cell truncation
+    let emojiCell = String(repeating: "👨‍👩‍👧‍👦中", count: 15) // 30 Characters
+    let unicodeCSV = "k,v\n1,\(emojiCell)\n"
+    let unicodeHead = HeadBytesResult(
+        data: Data(unicodeCSV.utf8),
+        totalFileSize: UInt64(unicodeCSV.utf8.count),
+        bytesRead: unicodeCSV.utf8.count,
+        truncatedBySizeLimit: false
+    )
+    let unicodeParsed = CSVParser.parse(
+        head: unicodeHead,
+        fileName: "unicode.csv",
+        config: exactTwoConfig,
+        maxCellChars: 20
+    )
+    try assertEqual(unicodeParsed.rows.count, 1)
+    try assertTrue(unicodeParsed.rows[0][1].isTruncated, "30-character CJK/emoji cell should truncate at 20 characters")
+    try assertEqual(unicodeParsed.rows[0][1].displayText.count, 20)
+    try assertEqual(unicodeParsed.rows[0][1].displayText, String(repeating: "👨‍👩‍👧‍👦中", count: 10))
+    try assertEqual(unicodeParsed.rows[0][1].fullText, emojiCell)
+
+    // Early exit on a large multi-megabyte UTF-8 BOM buffer without scanning trailing rows
+    var largeData = Data([0xEF, 0xBB, 0xBF])
+    largeData.append(Data("c1,c2,c3,c4\r\n".utf8))
+    let rowChunk = Data("alpha,beta,gamma,delta_extra_payload_0123456789abcdef0123456789abcdef\r\n".utf8)
+    let targetBytes = 4 * 1024 * 1024
+    largeData.reserveCapacity(targetBytes + rowChunk.count)
+    while largeData.count < targetBytes {
+        largeData.append(rowChunk)
+    }
+    let largeHead = HeadBytesResult(
+        data: largeData,
+        totalFileSize: UInt64(largeData.count),
+        bytesRead: largeData.count,
+        truncatedBySizeLimit: false
+    )
+    let largeParsed = CSVParser.parse(
+        head: largeHead,
+        fileName: "large.csv",
+        config: SpaceViewerConfig(maxLines: 5, maxSizeKB: 8192).effective(),
+        maxColumns: 3
+    )
+    try assertEqual(largeParsed.encodingName, "UTF-8")
+    try assertEqual(largeParsed.headers?.map(\CSVCell.displayText), ["c1", "c2", "c3"])
+    try assertEqual(largeParsed.rows.count, 5)
+    try assertEqual(largeParsed.displayedColumnCount, 3)
+    try assertEqual(largeParsed.totalDetectedColumns, 4)
+    try assertTrue(largeParsed.stoppedByLineLimit, "large buffer should stop early at max_lines")
 }
 
 func testArchiveSingleFileJSONLZipAndCSVZip() throws {
@@ -960,6 +1259,410 @@ func testPreviewSizeEstimatorContentHuggingAndBounds() throws {
     try assertEqual(csvSize.height, 880.0, "50-row CSV should open tall")
 }
 
+func testHTMLRendererEmitsStrictCSPAndEnglishLangInAllRenderers() throws {
+    let config = SpaceViewerConfig.default.effective()
+    let expectedPolicy = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none';"
+    let expectedMeta = "<meta http-equiv=\"Content-Security-Policy\" content=\"\(expectedPolicy)\">"
+
+    let jsonlLine = HeadLine(
+        lineNumber: 1,
+        data: Data(#"{"id":1,"ok":true}"#.utf8),
+        truncatedByLineLimit: false,
+        truncatedBySizeLimit: false
+    )
+    let jsonlData = JSONLFormatter.format(
+        head: HeadLinesResult(
+            lines: [jsonlLine],
+            totalFileSize: 18,
+            bytesRead: 18,
+            stoppedByLineLimit: false,
+            stoppedBySizeLimit: false,
+            hasMoreData: false
+        ),
+        fileName: "csp.jsonl",
+        config: config
+    )
+    let jsonlHTML = HTMLRenderer.renderJSONL(jsonlData, config: config)
+
+    let markdownData = MarkdownFormatter.render(markdown: "# Title\n\nBody", fileName: "csp.md")
+    let markdownHTML = HTMLRenderer.renderMarkdown(markdownData, config: config)
+
+    let archiveData = ArchivePreviewData(
+        fileName: "csp.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 128,
+        nodes: [ArchiveTreeNode(name: "README.md", kind: .file, size: 128)],
+        fileCount: 1,
+        folderCount: 0,
+        encryptedFileCount: 0,
+        allEntriesEncrypted: false,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 128,
+        singleStreamFilter: nil
+    )
+    let archiveHTML = HTMLRenderer.renderArchive(archiveData)
+
+    let csvText = "col1,col2\nval1,val2\n"
+    let csvData = CSVParser.parse(
+        head: HeadBytesResult(
+            data: Data(csvText.utf8),
+            totalFileSize: UInt64(csvText.utf8.count),
+            bytesRead: csvText.utf8.count,
+            truncatedBySizeLimit: false
+        ),
+        fileName: "csp.csv.zip",
+        config: config
+    )
+    let csvHTML = HTMLRenderer.renderCSV(csvData, config: config)
+
+    let errorHTML = HTMLRenderer.renderError(fileName: "broken.jsonl", message: "Read failed")
+
+    let renderedDocuments: [(String, String)] = [
+        ("renderJSONL", jsonlHTML),
+        ("renderMarkdown", markdownHTML),
+        ("renderArchive", archiveHTML),
+        ("renderCSV", csvHTML),
+        ("renderError", errorHTML)
+    ]
+
+    for (name, html) in renderedDocuments {
+        try assertTrue(html.contains("<html lang=\"en\">"), "\(name) should emit lang=\"en\" matching English UI chrome")
+        let headOpen = try unwrap(html.range(of: "<head>"), "\(name) should contain <head>")
+        let headClose = try unwrap(html.range(of: "</head>"), "\(name) should contain </head>")
+        let cspRange = try unwrap(html.range(of: expectedMeta), "\(name) should emit strict CSP meta tag")
+        try assertTrue(
+            cspRange.lowerBound >= headOpen.upperBound && cspRange.upperBound <= headClose.lowerBound,
+            "\(name) should emit CSP meta tag inside <head> before </head>"
+        )
+    }
+}
+
+func makeCraftedLargeSizeTarData(fileName: String, declaredSize: Int64) -> Data {
+    var header = [UInt8](repeating: 0, count: 512)
+    let nameBytes = Array(fileName.utf8.prefix(100))
+    for (index, byte) in nameBytes.enumerated() {
+        header[index] = byte
+    }
+
+    func writeASCII(_ text: String, at offset: Int) {
+        for (index, byte) in text.utf8.enumerated() {
+            header[offset + index] = byte
+        }
+    }
+
+    writeASCII("0000644\0", at: 100)
+    writeASCII("0000000\0", at: 108)
+    writeASCII("0000000\0", at: 116)
+
+    // GNU tar base-256 size encoding: 0x80 followed by 3 zero bytes and 8 big-endian size bytes.
+    header[124] = 0x80
+    let unsignedSize = UInt64(bitPattern: declaredSize)
+    for i in 0..<8 {
+        header[128 + i] = UInt8((unsignedSize >> (56 - 8 * i)) & 0xFF)
+    }
+
+    writeASCII("00000000000\0", at: 136)
+    for i in 148..<156 {
+        header[i] = 0x20 // Spaces for checksum calculation
+    }
+    header[156] = UInt8(ascii: "0") // Regular file
+    writeASCII("ustar\0", at: 257)
+    writeASCII("00", at: 263)
+
+    let checksum = header.reduce(0) { $0 + Int($1) }
+    let octalChecksum = String(checksum, radix: 8)
+    let paddedChecksum = String(repeating: "0", count: max(0, 6 - octalChecksum.count)) + octalChecksum
+    writeASCII(paddedChecksum, at: 148)
+    header[154] = 0
+    header[155] = 0x20
+
+    var out = Data(header)
+    out.append(Data(repeating: 0, count: 1024)) // Two 512-byte EOF blocks
+    return out
+}
+
+func testBoundedSkipTargetClampingAndOverflowSafety() throws {
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: 512, request: 256, fileSize: 4096),
+        768,
+        "normal skip within bounds should advance by request"
+    )
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: 512, request: 8192, fileSize: 1024),
+        1024,
+        "skip past EOF should clamp to fileSize"
+    )
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: 512, request: Int64.max, fileSize: 1024),
+        1024,
+        "Int64.max skip request should clamp to fileSize without overflowing"
+    )
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: 1, request: Int64.max, fileSize: Int64.max),
+        Int64.max,
+        "Int64.max skip request with Int64.max fileSize should clamp to Int64.max without overflowing"
+    )
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: 1024, request: 512, fileSize: 1024),
+        1024,
+        "skip at EOF should stay at current"
+    )
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: 2048, request: Int64.max, fileSize: 1024),
+        2048,
+        "current past fileSize should stay at current without seeking backward"
+    )
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: 10, request: 5, fileSize: Int64.min),
+        10,
+        "negative fileSize with positive current should not underflow"
+    )
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: 512, request: 0, fileSize: 1024),
+        512,
+        "zero request should stay at current"
+    )
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: 512, request: -1, fileSize: 1024),
+        512,
+        "negative request should stay at current"
+    )
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: 512, request: Int64.min, fileSize: 1024),
+        512,
+        "Int64.min request should stay at current"
+    )
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: -1, request: 100, fileSize: 1024),
+        0,
+        "negative current should return 0"
+    )
+    try assertEqual(
+        ArchiveReader.clampedSkipTarget(current: Int64.min, request: Int64.max, fileSize: 1024),
+        0,
+        "Int64.min current should return 0"
+    )
+}
+
+func testArchiveReaderCraftedHugeTarEntryDoesNotOverflow() throws {
+    let tempDir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let declaredSize = Int64.max - 511
+    let tarURL = tempDir.appendingPathComponent("crafted_huge.tar")
+    try makeCraftedLargeSizeTarData(fileName: "huge.bin", declaredSize: declaredSize).write(to: tarURL)
+
+    let content = try ArchiveReader.load(url: tarURL)
+    guard case .archive(let data) = content else {
+        throw TestFailure(description: "crafted_huge.tar should decode as archive without crashing")
+    }
+    try assertEqual(data.fileCount, 1, "crafted TAR should report the parsed entry")
+    try assertEqual(data.nodes.first?.name, "huge.bin")
+    try assertEqual(data.nodes.first?.size, UInt64(declaredSize))
+}
+
+func countOccurrences(of needle: String, in haystack: String) -> Int {
+    guard !needle.isEmpty else { return 0 }
+    var count = 0
+    var searchStart = haystack.startIndex
+    while let range = haystack.range(of: needle, range: searchStart..<haystack.endIndex) {
+        count += 1
+        searchStart = range.upperBound
+    }
+    return count
+}
+
+func testArchivePathDecoderMaxBytesTruncation() throws {
+    let longASCII = Array(String(repeating: "a", count: 5_000).utf8)
+    let decodedASCII = ArchivePathDecoder.decodeRawBytes(longASCII, maxBytes: 128)
+    try assertEqual(decodedASCII.utf8.count, 128, "ASCII path should cap at maxBytes")
+
+    let longUTF8 = Array(String(repeating: "中文", count: 100).utf8)
+    let decodedUTF8 = ArchivePathDecoder.decodeRawBytes(longUTF8, maxBytes: 10)
+    try assertTrue(decodedUTF8.utf8.count <= 10, "UTF-8 path should not exceed maxBytes")
+    try assertTrue(!decodedUTF8.contains("\u{FFFD}"), "truncated UTF-8 path should trim incomplete trailing bytes cleanly")
+    try assertEqual(decodedUTF8, "中文中", "10 bytes of 3-byte UTF-8 chars should trim to 9 bytes (3 chars)")
+}
+
+func testArchiveTreeBuilderDepthCappingAndLeafPreservation() throws {
+    let deepPath = String(repeating: "d/", count: 10_000) + "deep_leaf.txt"
+    let entry = ArchiveRawEntry(path: deepPath, kind: .file, size: 512, isEncrypted: true)
+
+    let built = ArchiveTreeBuilder.buildTree(from: [entry])
+    try assertTrue(built.truncatedDepth, "10,000-level path should record depth truncation")
+    try assertTrue(!built.stoppedByNodeLimit, "single deep path should fit within node limit after depth capping")
+    try assertEqual(built.fileCount, 1, "leaf file should be preserved")
+    try assertEqual(built.folderCount, SpaceViewerConstants.defaultArchiveMaxDepth - 1, "folders should be capped at maxDepth - 1")
+    try assertEqual(built.encryptedFileCount, 1)
+    try assertTrue(built.allEntriesEncrypted, "encrypted state should propagate through iterative post-order freeze")
+
+    var depth = 0
+    var currentNodes = built.nodes
+    var sawEllipsis = false
+    var leafName: String?
+    while let first = currentNodes.first {
+        depth += 1
+        try assertTrue(first.isEncrypted, "every ancestor folder should inherit encrypted state")
+        if first.name == "…" {
+            sawEllipsis = true
+        }
+        if !first.isDirectory {
+            leafName = first.name
+            break
+        }
+        currentNodes = first.children
+    }
+    try assertEqual(depth, SpaceViewerConstants.defaultArchiveMaxDepth, "tree depth should match maxDepth")
+    try assertTrue(sawEllipsis, "collapsed path should contain ellipsis placeholder folder")
+    try assertEqual(leafName, "deep_leaf.txt", "leaf filename should be preserved after collapsing")
+
+    let preview = ArchivePreviewData(
+        fileName: "deep_10k.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 1024,
+        nodes: built.nodes,
+        fileCount: built.fileCount,
+        folderCount: built.folderCount,
+        encryptedFileCount: built.encryptedFileCount,
+        allEntriesEncrypted: built.allEntriesEncrypted,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 1024,
+        singleStreamFilter: nil,
+        stoppedByNodeLimit: built.stoppedByNodeLimit,
+        truncatedDepth: built.truncatedDepth
+    )
+    let html = HTMLRenderer.renderArchive(preview)
+    try assertTrue(html.contains("deep_leaf.txt"), "HTML should render preserved leaf filename")
+    try assertTrue(html.contains("Deep paths collapsed at depth limit"), "HTML should note depth truncation in footnote")
+    try assertEqual(
+        countOccurrences(of: "<details", in: html),
+        countOccurrences(of: "</details>", in: html),
+        "HTML details tags should remain balanced"
+    )
+    let estimated = PreviewSizeEstimator.estimateArchive(preview)
+    try assertTrue(estimated.width >= 440.0 && estimated.height >= 240.0, "size estimator should handle capped deep archive iteratively")
+}
+
+func testArchiveTreeBuilderNodeLimitAndUniqueDeepChains() throws {
+    var entries: [ArchiveRawEntry] = []
+    entries.reserveCapacity(1_000)
+    let chainSuffix = (1...39).map { "lvl\($0)" }.joined(separator: "/")
+    for i in 0..<1_000 {
+        let path = "chain_\(i)/\(chainSuffix)/item_\(i).txt"
+        entries.append(ArchiveRawEntry(path: path, kind: .file, size: 64))
+    }
+
+    let built = ArchiveTreeBuilder.buildTree(from: entries)
+    try assertTrue(built.stoppedByNodeLimit, "1,000 unique 40-level chains should hit maxTreeNodes")
+    try assertTrue(!built.truncatedDepth, "41-component paths are under default maxDepth=64")
+    try assertEqual(
+        built.fileCount + built.folderCount,
+        SpaceViewerConstants.defaultArchiveMaxTreeNodes,
+        "total synthesized nodes must be capped at defaultArchiveMaxTreeNodes"
+    )
+
+    let preview = ArchivePreviewData(
+        fileName: "wide_deep.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 65_536,
+        nodes: built.nodes,
+        fileCount: built.fileCount,
+        folderCount: built.folderCount,
+        encryptedFileCount: built.encryptedFileCount,
+        allEntriesEncrypted: built.allEntriesEncrypted,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 65_536,
+        singleStreamFilter: nil,
+        stoppedByNodeLimit: built.stoppedByNodeLimit,
+        truncatedDepth: built.truncatedDepth
+    )
+    let html = HTMLRenderer.renderArchive(preview)
+    try assertTrue(html.contains("Tree truncated at node limit"), "HTML should note node limit truncation")
+    try assertEqual(
+        countOccurrences(of: "<details", in: html),
+        countOccurrences(of: "</details>", in: html),
+        "HTML details tags should remain balanced"
+    )
+}
+
+func testHTMLRendererIterativeRenderDepthAndByteBudget() throws {
+    let normalEntries: [ArchiveRawEntry] = [
+        ArchiveRawEntry(path: "project/src/app.swift", kind: .file, size: 2048),
+        ArchiveRawEntry(path: "project/docs/guide.md", kind: .file, size: 1024)
+    ]
+    let normalBuilt = ArchiveTreeBuilder.buildTree(from: normalEntries)
+    try assertTrue(!normalBuilt.stoppedByNodeLimit, "normal archive should not hit node limit")
+    try assertTrue(!normalBuilt.truncatedDepth, "normal archive should not hit depth limit")
+    let normalPreview = ArchivePreviewData(
+        fileName: "project.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 4096,
+        nodes: normalBuilt.nodes,
+        fileCount: normalBuilt.fileCount,
+        folderCount: normalBuilt.folderCount,
+        encryptedFileCount: 0,
+        allEntriesEncrypted: false,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 4096,
+        singleStreamFilter: nil,
+        stoppedByNodeLimit: normalBuilt.stoppedByNodeLimit,
+        truncatedDepth: normalBuilt.truncatedDepth
+    )
+    let normalHTML = HTMLRenderer.renderArchive(normalPreview)
+    try assertTrue(normalHTML.contains("app.swift") && normalHTML.contains("guide.md"), "normal archive should render all files")
+    try assertTrue(!normalHTML.contains("<footer class=\"footnote\">"), "normal archive should not render a truncation footnote")
+
+    var current = ArchiveTreeNode(name: "bottom.txt", kind: .file, size: 12)
+    for level in stride(from: 79, through: 0, by: -1) {
+        current = ArchiveTreeNode(name: "dir_\(level)", kind: .directory, children: [current])
+    }
+    let syntheticDeep = ArchivePreviewData(
+        fileName: "synthetic_deep.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 2048,
+        nodes: [current],
+        fileCount: 1,
+        folderCount: 80,
+        encryptedFileCount: 0,
+        allEntriesEncrypted: false,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 2048,
+        singleStreamFilter: nil
+    )
+
+    let depthCappedHTML = HTMLRenderer.renderArchive(syntheticDeep, maxDepth: 10, maxHTMLBytes: 1_000_000)
+    try assertTrue(depthCappedHTML.contains("Deep paths collapsed at depth limit"), "defensive render depth cap should add footnote")
+    try assertTrue(!depthCappedHTML.contains("bottom.txt"), "nodes beyond defensive render maxDepth should not render")
+    try assertEqual(
+        countOccurrences(of: "<details", in: depthCappedHTML),
+        countOccurrences(of: "</details>", in: depthCappedHTML),
+        "depth-capped HTML details tags should remain balanced"
+    )
+
+    let byteCappedHTML = HTMLRenderer.renderArchive(syntheticDeep, maxDepth: 64, maxHTMLBytes: 2048)
+    try assertTrue(byteCappedHTML.contains("Preview truncated at HTML size limit"), "HTML byte budget should add footnote")
+    try assertEqual(
+        countOccurrences(of: "<details", in: byteCappedHTML),
+        countOccurrences(of: "</details>", in: byteCappedHTML),
+        "byte-capped HTML should close all open details tags cleanly"
+    )
+}
+
 let cases: [(String, () throws -> Void)] = [
     ("testConfigPartialAndFlexibleMaxSizeDecoding", testConfigPartialAndFlexibleMaxSizeDecoding),
     ("testConfigRoundTripSaveLoad", testConfigRoundTripSaveLoad),
@@ -971,6 +1674,8 @@ let cases: [(String, () throws -> Void)] = [
     ("testMarkdownGFMTablesTasksCalloutsAndCodeBlocks", testMarkdownGFMTablesTasksCalloutsAndCodeBlocks),
     ("testMarkdownImagesPlaceholdersAndDataURI", testMarkdownImagesPlaceholdersAndDataURI),
     ("testMarkdownHTMLSanitizationAndTruncatedFenceHealing", testMarkdownHTMLSanitizationAndTruncatedFenceHealing),
+    ("testMarkdownLinkSchemeAllowlist", testMarkdownLinkSchemeAllowlist),
+    ("testMarkdownHTMLCommentStrippingEdgeCasesAndLinearTime", testMarkdownHTMLCommentStrippingEdgeCasesAndLinearTime),
     ("testArchivePathDecoderUTF8AndGBKFallback", testArchivePathDecoderUTF8AndGBKFallback),
     ("testArchiveTreeBuilderSortingNoiseAndEncryptionPropagation", testArchiveTreeBuilderSortingNoiseAndEncryptionPropagation),
     ("testArchiveReaderZipTarTarGzAnd7zRealArchives", testArchiveReaderZipTarTarGzAnd7zRealArchives),
@@ -979,7 +1684,14 @@ let cases: [(String, () throws -> Void)] = [
     ("testArchiveReaderSingleCompressedStreamsAndEdgeCases", testArchiveReaderSingleCompressedStreamsAndEdgeCases),
     ("testCSVParserQuotesGBKAndLimits", testCSVParserQuotesGBKAndLimits),
     ("testArchiveSingleFileJSONLZipAndCSVZip", testArchiveSingleFileJSONLZipAndCSVZip),
-    ("testPreviewSizeEstimatorContentHuggingAndBounds", testPreviewSizeEstimatorContentHuggingAndBounds)
+    ("testPreviewSizeEstimatorContentHuggingAndBounds", testPreviewSizeEstimatorContentHuggingAndBounds),
+    ("testHTMLRendererEmitsStrictCSPAndEnglishLangInAllRenderers", testHTMLRendererEmitsStrictCSPAndEnglishLangInAllRenderers),
+    ("testBoundedSkipTargetClampingAndOverflowSafety", testBoundedSkipTargetClampingAndOverflowSafety),
+    ("testArchiveReaderCraftedHugeTarEntryDoesNotOverflow", testArchiveReaderCraftedHugeTarEntryDoesNotOverflow),
+    ("testArchivePathDecoderMaxBytesTruncation", testArchivePathDecoderMaxBytesTruncation),
+    ("testArchiveTreeBuilderDepthCappingAndLeafPreservation", testArchiveTreeBuilderDepthCappingAndLeafPreservation),
+    ("testArchiveTreeBuilderNodeLimitAndUniqueDeepChains", testArchiveTreeBuilderNodeLimitAndUniqueDeepChains),
+    ("testHTMLRendererIterativeRenderDepthAndByteBudget", testHTMLRendererIterativeRenderDepthAndByteBudget)
 ]
 
 var failed = 0

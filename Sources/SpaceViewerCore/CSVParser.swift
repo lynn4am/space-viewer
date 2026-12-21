@@ -100,20 +100,28 @@ public enum CSVParser {
         }
 
         // Strip UTF-8 BOM if present
-        if rawData.count >= 3 && rawData[0] == 0xEF && rawData[1] == 0xBB && rawData[2] == 0xBF {
-            let sliced = truncatedAtEnd
-                ? StreamReader.trimIncompleteUTF8Tail(Data(rawData.dropFirst(3)))
-                : Data(rawData.dropFirst(3))
-            if let str = String(data: sliced, encoding: .utf8) {
-                return (str, "UTF-8")
+        if rawData.count >= 3 {
+            let start = rawData.startIndex
+            if rawData[start] == 0xEF && rawData[start + 1] == 0xBB && rawData[start + 2] == 0xBF {
+                let withoutBOM = rawData.dropFirst(3)
+                let sliced = truncatedAtEnd
+                    ? StreamReader.trimIncompleteUTF8Tail(withoutBOM)
+                    : withoutBOM
+                if let str = String(data: sliced, encoding: .utf8) {
+                    return (str, "UTF-8")
+                }
             }
         }
 
         // Check UTF-16 BOM
-        if rawData.count >= 2 && ((rawData[0] == 0xFF && rawData[1] == 0xFE) || (rawData[0] == 0xFE && rawData[1] == 0xFF)) {
-            let usable = (truncatedAtEnd && rawData.count % 2 == 1) ? rawData.dropLast() : rawData
-            if let str = String(data: usable, encoding: .utf16) {
-                return (str, "UTF-16")
+        if rawData.count >= 2 {
+            let start = rawData.startIndex
+            if (rawData[start] == 0xFF && rawData[start + 1] == 0xFE)
+                || (rawData[start] == 0xFE && rawData[start + 1] == 0xFF) {
+                let usable = (truncatedAtEnd && rawData.count % 2 == 1) ? rawData.dropLast() : rawData
+                if let str = String(data: usable, encoding: .utf16) {
+                    return (str, "UTF-16")
+                }
             }
         }
 
@@ -230,83 +238,202 @@ public enum CSVParser {
             currentRowTotalCols = 0
         }
 
-        let chars = Array(text)
-        var i = 0
-        let n = chars.count
-
-        while i < n {
-            let ch = chars[i]
-            if inQuotes {
-                if ch == "\"" {
-                    if i + 1 < n && chars[i + 1] == "\"" {
-                        if currentRow.count < maxColumns {
-                            if fieldCharCount < maxStoredFullChars {
-                                fieldBuffer.append("\"")
-                            } else {
-                                fieldWasClippedAtStorageCap = true
-                            }
-                            fieldCharCount += 1
-                        }
-                        i += 2
-                        continue
-                    } else {
-                        inQuotes = false
-                        i += 1
-                        continue
-                    }
-                } else {
-                    if currentRow.count < maxColumns {
-                        if fieldCharCount < maxStoredFullChars {
-                            fieldBuffer.append(ch)
-                        } else {
-                            fieldWasClippedAtStorageCap = true
-                        }
-                        fieldCharCount += 1
-                    }
-                    i += 1
-                    continue
+        func appendSlice(_ slice: Substring) {
+            guard !slice.isEmpty, currentRow.count < maxColumns else { return }
+            if fieldCharCount >= maxStoredFullChars {
+                fieldWasClippedAtStorageCap = true
+                if fieldCharCount <= maxCellChars {
+                    fieldCharCount += slice.count
                 }
+                return
+            }
+            let remaining = maxStoredFullChars - fieldCharCount
+            var idx = slice.startIndex
+            var taken = 0
+            while idx < slice.endIndex && taken < remaining {
+                idx = slice.index(after: idx)
+                taken += 1
+            }
+            fieldBuffer.append(contentsOf: slice[..<idx])
+            fieldCharCount += taken
+            if idx < slice.endIndex {
+                fieldWasClippedAtStorageCap = true
+                if fieldCharCount <= maxCellChars {
+                    fieldCharCount += slice[idx...].count
+                }
+            }
+        }
+
+        func appendQuote() {
+            guard currentRow.count < maxColumns else { return }
+            if fieldCharCount < maxStoredFullChars {
+                fieldBuffer.append("\"")
+                fieldCharCount += 1
             } else {
-                if atFieldStart && ch == "\"" {
-                    inQuotes = true
-                    atFieldStart = false
-                    i += 1
-                    continue
-                } else if ch == delimiter {
-                    commitField()
-                    i += 1
-                    continue
-                } else if ch == "\r" || ch == "\n" {
-                    commitField()
-                    commitRow()
-                    lastRowEndedWithNewline = true
+                fieldWasClippedAtStorageCap = true
+                if fieldCharCount <= maxCellChars {
+                    fieldCharCount += 1
+                }
+            }
+        }
 
-                    if ch == "\r" && i + 1 < n && chars[i + 1] == "\n" {
-                        i += 2
-                    } else {
-                        i += 1
-                    }
+        if let delimByte = delimiter.asciiValue {
+            let quoteByte: UInt8 = 0x22
+            let crByte: UInt8 = 0x0D
+            let lfByte: UInt8 = 0x0A
+            let utf8 = text.utf8
+            var i = utf8.startIndex
+            let end = utf8.endIndex
 
-                    if rows.count >= maxRows {
-                        if i < n {
-                            hitRowLimit = true
-                        }
-                        break
-                    }
-                    continue
-                } else {
-                    atFieldStart = false
-                    lastRowEndedWithNewline = false
-                    if currentRow.count < maxColumns {
-                        if fieldCharCount < maxStoredFullChars {
-                            fieldBuffer.append(ch)
+            while i < end {
+                let b = utf8[i]
+                if inQuotes {
+                    if b == quoteByte {
+                        let next = utf8.index(after: i)
+                        if next < end && utf8[next] == quoteByte {
+                            appendQuote()
+                            i = utf8.index(after: next)
                         } else {
-                            fieldWasClippedAtStorageCap = true
+                            inQuotes = false
+                            i = next
                         }
-                        fieldCharCount += 1
+                    } else {
+                        let runStart = i
+                        i = utf8.index(after: i)
+                        while i < end && utf8[i] != quoteByte {
+                            i = utf8.index(after: i)
+                        }
+                        if currentRow.count < maxColumns {
+                            appendSlice(text[runStart..<i])
+                        }
                     }
-                    i += 1
-                    continue
+                } else {
+                    if atFieldStart && b == quoteByte {
+                        inQuotes = true
+                        atFieldStart = false
+                        i = utf8.index(after: i)
+                    } else if b == delimByte {
+                        commitField()
+                        i = utf8.index(after: i)
+                    } else if b == crByte || b == lfByte {
+                        commitField()
+                        commitRow()
+                        lastRowEndedWithNewline = true
+
+                        var next = utf8.index(after: i)
+                        if b == crByte && next < end && utf8[next] == lfByte {
+                            next = utf8.index(after: next)
+                        }
+                        i = next
+
+                        if rows.count >= maxRows {
+                            if i < end {
+                                hitRowLimit = true
+                            }
+                            break
+                        }
+                    } else {
+                        atFieldStart = false
+                        lastRowEndedWithNewline = false
+                        let runStart = i
+                        i = utf8.index(after: i)
+                        while i < end {
+                            let cur = utf8[i]
+                            if cur == delimByte || cur == crByte || cur == lfByte {
+                                break
+                            }
+                            i = utf8.index(after: i)
+                        }
+                        if currentRow.count < maxColumns {
+                            appendSlice(text[runStart..<i])
+                        }
+                    }
+                }
+            }
+        } else {
+            let scalars = text.unicodeScalars
+            let delimScalars = delimiter.unicodeScalars
+            let quoteScalar: Unicode.Scalar = "\""
+            let crScalar: Unicode.Scalar = "\r"
+            let lfScalar: Unicode.Scalar = "\n"
+
+            func matchDelimiter(at index: String.UnicodeScalarView.Index) -> String.UnicodeScalarView.Index? {
+                var cur = index
+                for expected in delimScalars {
+                    guard cur < scalars.endIndex && scalars[cur] == expected else {
+                        return nil
+                    }
+                    cur = scalars.index(after: cur)
+                }
+                return cur
+            }
+
+            var i = scalars.startIndex
+            let end = scalars.endIndex
+
+            while i < end {
+                let sc = scalars[i]
+                if inQuotes {
+                    if sc == quoteScalar {
+                        let next = scalars.index(after: i)
+                        if next < end && scalars[next] == quoteScalar {
+                            appendQuote()
+                            i = scalars.index(after: next)
+                        } else {
+                            inQuotes = false
+                            i = next
+                        }
+                    } else {
+                        let runStart = i
+                        i = scalars.index(after: i)
+                        while i < end && scalars[i] != quoteScalar {
+                            i = scalars.index(after: i)
+                        }
+                        if currentRow.count < maxColumns {
+                            appendSlice(text[runStart..<i])
+                        }
+                    }
+                } else {
+                    if atFieldStart && sc == quoteScalar {
+                        inQuotes = true
+                        atFieldStart = false
+                        i = scalars.index(after: i)
+                    } else if let afterDelim = matchDelimiter(at: i) {
+                        commitField()
+                        i = afterDelim
+                    } else if sc == crScalar || sc == lfScalar {
+                        commitField()
+                        commitRow()
+                        lastRowEndedWithNewline = true
+
+                        var next = scalars.index(after: i)
+                        if sc == crScalar && next < end && scalars[next] == lfScalar {
+                            next = scalars.index(after: next)
+                        }
+                        i = next
+
+                        if rows.count >= maxRows {
+                            if i < end {
+                                hitRowLimit = true
+                            }
+                            break
+                        }
+                    } else {
+                        atFieldStart = false
+                        lastRowEndedWithNewline = false
+                        let runStart = i
+                        i = scalars.index(after: i)
+                        while i < end {
+                            let cur = scalars[i]
+                            if cur == crScalar || cur == lfScalar || matchDelimiter(at: i) != nil {
+                                break
+                            }
+                            i = scalars.index(after: i)
+                        }
+                        if currentRow.count < maxColumns {
+                            appendSlice(text[runStart..<i])
+                        }
+                    }
                 }
             }
         }

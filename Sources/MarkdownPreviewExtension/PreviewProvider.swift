@@ -18,10 +18,10 @@ final class SpaceViewerMarkdownPreviewProvider: QLPreviewProvider, QLPreviewingC
             html = HTMLRenderer.renderMarkdown(parsed, config: config)
             canvasSize = PreviewSizeEstimator.estimateMarkdown(parsed)
             logger.notice(
-                "Rendered Markdown \(fileURL.lastPathComponent, privacy: .public): bytes=\(parsed.bytesRead) truncated=\(parsed.hasMoreData) size=\(Int(canvasSize.width))x\(Int(canvasSize.height))"
+                "Rendered Markdown \(fileURL.lastPathComponent, privacy: .private(mask: .hash)): bytes=\(parsed.bytesRead) truncated=\(parsed.hasMoreData) size=\(Int(canvasSize.width))x\(Int(canvasSize.height))"
             )
         } catch {
-            logger.error("Failed to preview Markdown \(fileURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            logger.error("Failed to preview Markdown \(fileURL.lastPathComponent, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private)")
             html = HTMLRenderer.renderError(fileName: fileURL.lastPathComponent, message: error.localizedDescription)
             canvasSize = PreviewSizeEstimator.errorSize
         }

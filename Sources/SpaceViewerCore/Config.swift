@@ -16,7 +16,12 @@ public enum SpaceViewerConstants {
 
     public static let defaultArchiveMaxEntries = 1_000
     public static let defaultArchiveMaxScanBytes: Int64 = 16 * 1024 * 1024
+    public static let defaultArchiveMaxDecompressedScanBytes: Int64 = 64 * 1024 * 1024
     public static let defaultArchiveMaxScanDurationSeconds: Double = 0.8
+    public static let defaultArchiveMaxPathBytes = 4_096
+    public static let defaultArchiveMaxDepth = 64
+    public static let defaultArchiveMaxTreeNodes = 4_000
+    public static let defaultArchiveMaxHTMLBytes = 4 * 1024 * 1024
 
     public static let defaultCSVMaxColumns = 50
     public static let defaultCSVMaxCellChars = 200
