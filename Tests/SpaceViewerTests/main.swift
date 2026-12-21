@@ -587,6 +587,79 @@ func testArchiveReaderBoundedLimitsAndStreamBudget() throws {
     try assertEqual(budgetedData.fileCount, 1, "should keep first entry discovered before hitting budget")
     let budgetHTML = HTMLRenderer.renderArchive(budgetedData)
     try assertTrue(budgetHTML.contains("Scanned first"), "should show compressed-stream scan cap footnote")
+
+    // 3. Highly compressed zero-filled streaming archive (decompression bomb) hits decompressed byte budget
+    let bombDir = tempDir.appendingPathComponent("bombtar", isDirectory: true)
+    try FileManager.default.createDirectory(at: bombDir, withIntermediateDirectories: true)
+    try Data(count: 4 * 1024 * 1024).write(to: bombDir.appendingPathComponent("01_zeros.bin"))
+    try Data("after".utf8).write(to: bombDir.appendingPathComponent("02_after.txt"))
+    let quotedBomb = bombDir.path.replacingOccurrences(of: "'", with: "'\\''")
+    try runShell("cd '\(quotedBomb)' && tar -czf ../bomb.tar.gz 01_zeros.bin 02_after.txt")
+
+    let bombStartNs = DispatchTime.now().uptimeNanoseconds
+    let bombResult = try ArchiveReader.load(
+        url: tempDir.appendingPathComponent("bomb.tar.gz"),
+        limits: ArchiveScanLimits(
+            maxEntries: 100,
+            maxScanBytes: 16 * 1024 * 1024,
+            maxDecompressedScanBytes: 128 * 1024,
+            maxScanDurationSeconds: 1.0
+        )
+    )
+    let bombElapsedSec = Double(DispatchTime.now().uptimeNanoseconds - bombStartNs) / 1_000_000_000.0
+    try assertTrue(bombElapsedSec < 1.0, "decompression bomb scan should finish within time budget (took \(bombElapsedSec)s)")
+    guard case .archive(let bombData) = bombResult else {
+        throw TestFailure(description: "bomb.tar.gz should decode as archive")
+    }
+    try assertTrue(bombData.stoppedByScanBudget, "highly compressed archive should stop by decompressed scan budget")
+    try assertEqual(bombData.fileCount, 1, "should retain first entry discovered before exceeding decompressed budget")
+    try assertEqual(bombData.nodes.first?.name, "01_zeros.bin")
+    let bombHTML = HTMLRenderer.renderArchive(bombData)
+    try assertTrue(bombHTML.contains("Scanned first"), "should show scan budget footnote after decompressed cap")
+
+    // 4. Second pass (extractSingleEntryPreview) with a large highly compressed noise entry before a .jsonl entry
+    let noiseBombDir = tempDir.appendingPathComponent("noise_bomb_tar", isDirectory: true)
+    try FileManager.default.createDirectory(at: noiseBombDir, withIntermediateDirectories: true)
+    try Data(count: 300 * 1024).write(to: noiseBombDir.appendingPathComponent(".DS_Store"))
+    try Data("{\"id\":1,\"msg\":\"hello\"}\n".utf8).write(to: noiseBombDir.appendingPathComponent("events.jsonl"))
+    let quotedNoiseBomb = noiseBombDir.path.replacingOccurrences(of: "'", with: "'\\''")
+    try runShell("cd '\(quotedNoiseBomb)' && tar -czf ../noise_bomb.tar.gz .DS_Store events.jsonl")
+
+    let effective = SpaceViewerConfig(maxLines: 10, maxSizeKB: 64).effective()
+    let pass2StartNs = DispatchTime.now().uptimeNanoseconds
+    let pass2Budgeted = try ArchiveReader.load(
+        url: tempDir.appendingPathComponent("noise_bomb.tar.gz"),
+        config: effective,
+        limits: ArchiveScanLimits(
+            maxEntries: 100,
+            maxScanBytes: 16 * 1024 * 1024,
+            maxDecompressedScanBytes: 400 * 1024,
+            maxScanDurationSeconds: 1.0
+        )
+    )
+    let pass2ElapsedSec = Double(DispatchTime.now().uptimeNanoseconds - pass2StartNs) / 1_000_000_000.0
+    try assertTrue(pass2ElapsedSec < 1.0, "second-pass preview extraction should stay within time budget (took \(pass2ElapsedSec)s)")
+    guard case .archive(let fallbackData) = pass2Budgeted else {
+        throw TestFailure(description: "noise_bomb.tar.gz should fall back to archive view when second pass exceeds decompressed budget")
+    }
+    try assertEqual(fallbackData.fileCount, 1, "archive fallback should retain the single visible jsonl entry")
+    try assertEqual(fallbackData.nodes.first?.name, "events.jsonl")
+    try assertEqual(fallbackData.filteredNoiseCount, 1)
+
+    let pass2WithinBudget = try ArchiveReader.load(
+        url: tempDir.appendingPathComponent("noise_bomb.tar.gz"),
+        config: effective,
+        limits: ArchiveScanLimits(
+            maxEntries: 100,
+            maxScanBytes: 16 * 1024 * 1024,
+            maxDecompressedScanBytes: 1024 * 1024,
+            maxScanDurationSeconds: 1.0
+        )
+    )
+    guard case .jsonl(let inlineJSONL) = pass2WithinBudget else {
+        throw TestFailure(description: "noise_bomb.tar.gz should render inline JSONL when both passes fit within decompressed budget")
+    }
+    try assertEqual(inlineJSONL.records.count, 1)
 }
 
 func testArchiveReaderSingleCompressedStreamsAndEdgeCases() throws {

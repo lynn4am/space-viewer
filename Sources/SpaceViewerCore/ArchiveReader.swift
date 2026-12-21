@@ -5,21 +5,25 @@ import Foundation
 public struct ArchiveScanLimits: Sendable, Equatable {
     public let maxEntries: Int
     public let maxScanBytes: Int64
+    public let maxDecompressedScanBytes: Int64
     public let maxScanDurationSeconds: Double
 
     public static let `default` = ArchiveScanLimits(
         maxEntries: SpaceViewerConstants.defaultArchiveMaxEntries,
         maxScanBytes: SpaceViewerConstants.defaultArchiveMaxScanBytes,
+        maxDecompressedScanBytes: SpaceViewerConstants.defaultArchiveMaxDecompressedScanBytes,
         maxScanDurationSeconds: SpaceViewerConstants.defaultArchiveMaxScanDurationSeconds
     )
 
     public init(
         maxEntries: Int = SpaceViewerConstants.defaultArchiveMaxEntries,
         maxScanBytes: Int64 = SpaceViewerConstants.defaultArchiveMaxScanBytes,
+        maxDecompressedScanBytes: Int64 = SpaceViewerConstants.defaultArchiveMaxDecompressedScanBytes,
         maxScanDurationSeconds: Double = SpaceViewerConstants.defaultArchiveMaxScanDurationSeconds
     ) {
         self.maxEntries = max(1, maxEntries)
         self.maxScanBytes = max(4096, maxScanBytes)
+        self.maxDecompressedScanBytes = max(4096, maxDecompressedScanBytes)
         self.maxScanDurationSeconds = max(0.05, maxScanDurationSeconds)
     }
 }
@@ -537,6 +541,7 @@ private final class BoundedReadContext {
     let fd: Int32
     let fileSize: Int64
     let maxScanBytes: Int64
+    let maxDecompressedScanBytes: Int64
     let probeMaxBytes: Int64
     let deadlineNs: UInt64
     let buffer: UnsafeMutableRawPointer
@@ -545,15 +550,36 @@ private final class BoundedReadContext {
     var enforceBudget: Bool = false
     var probeBytesRead: Int64 = 0
     var scanBytesRead: Int64 = 0
+    var decompressedBytesRead: Int64 = 0
     var stoppedByBudget: Bool = false
 
-    init(fd: Int32, fileSize: Int64, maxScanBytes: Int64, maxDurationSeconds: Double) {
+    var isDeadlineExceeded: Bool {
+        DispatchTime.now().uptimeNanoseconds >= deadlineNs
+    }
+
+    var remainingDecompressedBytes: Int64 {
+        max(0, maxDecompressedScanBytes - decompressedBytesRead)
+    }
+
+    init(
+        fd: Int32,
+        fileSize: Int64,
+        maxScanBytes: Int64,
+        maxDecompressedScanBytes: Int64,
+        maxDurationSeconds: Double,
+        deadlineNs: UInt64? = nil
+    ) {
         self.fd = fd
         self.fileSize = fileSize
         self.maxScanBytes = maxScanBytes
+        self.maxDecompressedScanBytes = max(0, maxDecompressedScanBytes)
         self.probeMaxBytes = max(maxScanBytes, 512 * 1024)
-        let durationNs = UInt64(max(0.05, maxDurationSeconds) * 1_000_000_000.0)
-        self.deadlineNs = DispatchTime.now().uptimeNanoseconds &+ durationNs
+        if let deadlineNs {
+            self.deadlineNs = deadlineNs
+        } else {
+            let durationNs = UInt64(max(0.05, maxDurationSeconds) * 1_000_000_000.0)
+            self.deadlineNs = DispatchTime.now().uptimeNanoseconds &+ durationNs
+        }
         self.buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 16)
     }
 
@@ -568,7 +594,7 @@ private let boundedReadCallback: LibArchiveLibrary.ReadCallback = { _, clientDat
 
     let currentRead = ctx.enforceBudget ? ctx.scanBytesRead : ctx.probeBytesRead
     let activeLimit = ctx.enforceBudget ? ctx.maxScanBytes : ctx.probeMaxBytes
-    if currentRead >= activeLimit || DispatchTime.now().uptimeNanoseconds >= ctx.deadlineNs {
+    if ctx.stoppedByBudget || currentRead >= activeLimit || ctx.isDeadlineExceeded {
         ctx.stoppedByBudget = true
         return 0
     }
@@ -590,12 +616,20 @@ private let boundedReadCallback: LibArchiveLibrary.ReadCallback = { _, clientDat
 private let boundedSeekCallback: LibArchiveLibrary.SeekCallback = { _, clientData, offset, whence in
     guard let clientData else { return -1 }
     let ctx = Unmanaged<BoundedReadContext>.fromOpaque(clientData).takeUnretainedValue()
+    if ctx.stoppedByBudget || ctx.isDeadlineExceeded {
+        ctx.stoppedByBudget = true
+        return -1
+    }
     return Int64(Darwin.lseek(ctx.fd, off_t(offset), whence))
 }
 
 private let boundedSkipCallback: LibArchiveLibrary.SkipCallback = { _, clientData, request in
     guard let clientData, request > 0 else { return 0 }
     let ctx = Unmanaged<BoundedReadContext>.fromOpaque(clientData).takeUnretainedValue()
+    if ctx.stoppedByBudget || ctx.isDeadlineExceeded {
+        ctx.stoppedByBudget = true
+        return 0
+    }
     let current = Int64(Darwin.lseek(ctx.fd, 0, SEEK_CUR))
     guard current >= 0 else { return 0 }
     let target = min(ctx.fileSize, current + request)
@@ -677,6 +711,7 @@ public enum ArchiveReader {
             fd: fd,
             fileSize: Int64(fileSize),
             maxScanBytes: limits.maxScanBytes,
+            maxDecompressedScanBytes: limits.maxDecompressedScanBytes,
             maxDurationSeconds: limits.maxScanDurationSeconds
         )
 
@@ -730,8 +765,15 @@ public enum ArchiveReader {
 
         let maxRawHeaders = max(limits.maxEntries * 8, limits.maxEntries + 4_000)
         var rawHeaderCount = 0
+        var drainBuf: [UInt8] = []
 
         while rawHeaderCount < maxRawHeaders {
+            if ctx.stoppedByBudget || ctx.isDeadlineExceeded {
+                ctx.stoppedByBudget = true
+                stoppedByScanBudget = true
+                break
+            }
+
             var entryPtr: OpaquePointer?
             let rc = lib.readNextHeader(archive, &entryPtr)
 
@@ -783,10 +825,44 @@ public enum ArchiveReader {
             let path = decodeEntryPathname(lib: lib, entry: entry)
             let (components, hasTrailingSlash) = ArchiveTreeBuilder.normalizePath(path)
             if components.isEmpty {
+                if isFilteredStreamingFormat(filter: detectedFilter) {
+                    let drainResult = drainCurrentEntry(
+                        lib: lib,
+                        archive: archive,
+                        entry: entry,
+                        ctx: ctx,
+                        buffer: &drainBuf
+                    )
+                    if drainResult == .budgetExceeded {
+                        stoppedByScanBudget = true
+                        break
+                    }
+                    if drainResult == .readError {
+                        if !rawEntries.isEmpty { break }
+                        throw ArchiveReadError.corruptedArchive(currentErrorString(lib, archive))
+                    }
+                }
                 continue
             }
             if ArchiveTreeBuilder.isFinderNoise(components: components) {
                 filteredNoiseCount += 1
+                if isFilteredStreamingFormat(filter: detectedFilter) {
+                    let drainResult = drainCurrentEntry(
+                        lib: lib,
+                        archive: archive,
+                        entry: entry,
+                        ctx: ctx,
+                        buffer: &drainBuf
+                    )
+                    if drainResult == .budgetExceeded {
+                        stoppedByScanBudget = true
+                        break
+                    }
+                    if drainResult == .readError {
+                        if !rawEntries.isEmpty { break }
+                        throw ArchiveReadError.corruptedArchive(currentErrorString(lib, archive))
+                    }
+                }
                 continue
             }
 
@@ -833,6 +909,23 @@ public enum ArchiveReader {
                     isEncrypted: encrypted
                 )
             )
+
+            if isFilteredStreamingFormat(filter: detectedFilter) {
+                let drainResult = drainCurrentEntry(
+                    lib: lib,
+                    archive: archive,
+                    entry: entry,
+                    ctx: ctx,
+                    buffer: &drainBuf
+                )
+                if drainResult == .budgetExceeded {
+                    stoppedByScanBudget = true
+                    break
+                }
+                if drainResult == .readError {
+                    break
+                }
+            }
         }
 
         if headerEncrypted {
@@ -861,7 +954,9 @@ public enum ArchiveReader {
                 targetKind: targetKind,
                 archiveFileName: fileName,
                 config: config,
-                limits: limits
+                limits: limits,
+                remainingDecompressedBytes: ctx.remainingDecompressedBytes,
+                deadlineNs: ctx.deadlineNs
             ) {
                 return direct
             }
@@ -934,7 +1029,9 @@ public enum ArchiveReader {
         targetKind: InlineTargetKind,
         archiveFileName: String,
         config: EffectivePreviewConfig,
-        limits: ArchiveScanLimits
+        limits: ArchiveScanLimits,
+        remainingDecompressedBytes: Int64,
+        deadlineNs: UInt64
     ) -> ArchivePreviewContent? {
         guard Darwin.lseek(fd, 0, SEEK_SET) == 0 else { return nil }
         guard let archive = lib.readNew() else { return nil }
@@ -957,7 +1054,9 @@ public enum ArchiveReader {
             fd: fd,
             fileSize: Int64(fileSize),
             maxScanBytes: limits.maxScanBytes,
-            maxDurationSeconds: limits.maxScanDurationSeconds
+            maxDecompressedScanBytes: remainingDecompressedBytes,
+            maxDurationSeconds: limits.maxScanDurationSeconds,
+            deadlineNs: deadlineNs
         )
 
         return withExtendedLifetime(ctx) {
@@ -972,15 +1071,38 @@ public enum ArchiveReader {
             }
             ctx.enforceBudget = true
 
+            var detectedFilter = ""
+            var drainBuf: [UInt8] = []
             var currentHeaderIndex = 0
             while currentHeaderIndex < targetHeaderIndex {
+                if ctx.stoppedByBudget || ctx.isDeadlineExceeded {
+                    ctx.stoppedByBudget = true
+                    return nil
+                }
                 var entryPtr: OpaquePointer?
                 let rc = lib.readNextHeader(archive, &entryPtr)
                 guard rc == LibArchiveLibrary.archiveOK || rc == LibArchiveLibrary.archiveWarn,
-                      entryPtr != nil else {
+                      let entry = entryPtr else {
                     return nil
                 }
                 currentHeaderIndex += 1
+
+                if detectedFilter.isEmpty {
+                    detectedFilter = lib.filterName(archive, 0).map { String(cString: $0) } ?? "none"
+                }
+
+                if currentHeaderIndex < targetHeaderIndex,
+                   isFilteredStreamingFormat(filter: detectedFilter) {
+                    if drainCurrentEntry(
+                        lib: lib,
+                        archive: archive,
+                        entry: entry,
+                        ctx: ctx,
+                        buffer: &drainBuf
+                    ) != .completed {
+                        return nil
+                    }
+                }
             }
 
             let sourceDesc = "From archive: \(entryPath)"
@@ -1022,7 +1144,10 @@ public enum ArchiveReader {
 
         let readChunk: (Int) throws -> Data = { maxCount in
             guard maxCount > 0 else { return Data() }
-            if ctx.stoppedByBudget { return Data() }
+            if ctx.stoppedByBudget || ctx.isDeadlineExceeded {
+                ctx.stoppedByBudget = true
+                return Data()
+            }
             let toRead = min(maxCount, readBuf.count)
             let n = readBuf.withUnsafeMutableBytes { rawBuf in
                 lib.readData(archive, rawBuf.baseAddress, toRead)
@@ -1157,6 +1282,67 @@ public enum ArchiveReader {
     }
 
     // MARK: - Helpers
+
+    private enum DrainResult {
+        case completed
+        case budgetExceeded
+        case readError
+    }
+
+    private static func isFilteredStreamingFormat(filter: String) -> Bool {
+        !filter.isEmpty && filter != "none"
+    }
+
+    private static func drainCurrentEntry(
+        lib: LibArchiveLibrary,
+        archive: OpaquePointer,
+        entry: OpaquePointer,
+        ctx: BoundedReadContext,
+        buffer: inout [UInt8]
+    ) -> DrainResult {
+        if ctx.stoppedByBudget || ctx.isDeadlineExceeded {
+            ctx.stoppedByBudget = true
+            return .budgetExceeded
+        }
+
+        if lib.entrySizeIsSet(entry) != 0 {
+            let declaredSize = lib.entrySize(entry)
+            if declaredSize > 0 && declaredSize > ctx.remainingDecompressedBytes {
+                ctx.stoppedByBudget = true
+                return .budgetExceeded
+            }
+            if declaredSize == 0 {
+                return .completed
+            }
+        }
+
+        if buffer.isEmpty {
+            buffer = [UInt8](repeating: 0, count: 32_768)
+        }
+
+        while true {
+            if ctx.stoppedByBudget || ctx.isDeadlineExceeded {
+                ctx.stoppedByBudget = true
+                return .budgetExceeded
+            }
+            let remaining = ctx.remainingDecompressedBytes
+            if remaining <= 0 {
+                ctx.stoppedByBudget = true
+                return .budgetExceeded
+            }
+            let toRead = Int(min(Int64(buffer.count), remaining))
+            let n = buffer.withUnsafeMutableBytes { rawBuf in
+                lib.readData(archive, rawBuf.baseAddress, toRead)
+            }
+            if n == 0 {
+                return ctx.stoppedByBudget ? .budgetExceeded : .completed
+            }
+            if n < 0 {
+                return ctx.stoppedByBudget ? .budgetExceeded : .readError
+            }
+            ctx.decompressedBytesRead += Int64(n)
+        }
+    }
 
     private static func decodeEntryPathname(lib: LibArchiveLibrary, entry: OpaquePointer) -> String {
         if let utf8Ptr = lib.entryPathnameUTF8(entry) {
