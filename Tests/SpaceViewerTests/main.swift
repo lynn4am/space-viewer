@@ -244,6 +244,61 @@ func testMarkdownGFMTablesTasksCalloutsAndCodeBlocks() throws {
     try assertTrue(html.contains("let ok = 1 &lt; 2 &amp;&amp; true"), "should escape code block contents")
 }
 
+func testMarkdownTaskListAccessibilityState() throws {
+    let md = """
+    - [x] Ship release notes
+    - [X] Verify uppercase marker
+    - [ ] Update screenshots
+      - [x] Nested completed subtask
+      - [ ] Nested incomplete subtask
+
+    Regular list:
+
+    - Plain bullet item
+    - Another plain item
+    """
+
+    let parsed = MarkdownFormatter.render(markdown: md, fileName: "tasks.md")
+    let html = HTMLRenderer.renderMarkdown(parsed, config: SpaceViewerConfig.default.effective())
+
+    try assertTrue(
+        html.contains("<span class=\"task-text\"><span class=\"sr-only\">Completed: </span>Ship release notes</span>"),
+        "checked [x] task should emit Completed screen-reader prefix before task text"
+    )
+    try assertTrue(
+        html.contains("<span class=\"task-text\"><span class=\"sr-only\">Completed: </span>Verify uppercase marker</span>"),
+        "uppercase [X] task should emit Completed screen-reader prefix"
+    )
+    try assertTrue(
+        html.contains("<span class=\"task-text\"><span class=\"sr-only\">Incomplete: </span>Update screenshots</span>"),
+        "unchecked [ ] task should emit Incomplete screen-reader prefix before task text"
+    )
+    try assertTrue(
+        html.contains("<span class=\"task-text\"><span class=\"sr-only\">Completed: </span>Nested completed subtask</span>"),
+        "nested checked task should emit Completed screen-reader prefix"
+    )
+    try assertTrue(
+        html.contains("<span class=\"task-text\"><span class=\"sr-only\">Incomplete: </span>Nested incomplete subtask</span>"),
+        "nested unchecked task should emit Incomplete screen-reader prefix"
+    )
+    try assertTrue(
+        html.contains("class=\"task-box is-checked\"") && html.contains("aria-hidden=\"true\""),
+        "checkbox SVG should remain aria-hidden for visual rendering"
+    )
+    try assertTrue(
+        html.contains("<li><p>Plain bullet item</p>\n</li>"),
+        "regular unordered list items should remain unchanged without task wrappers"
+    )
+    try assertTrue(
+        html.contains(".sr-only {") && html.contains("clip-path: inset(50%);"),
+        "rendered Markdown HTML should include the .sr-only visually hidden CSS rule"
+    )
+
+    let plainParsed = MarkdownFormatter.render(markdown: "- First item\n- Second item\n", fileName: "plain.md")
+    try assertTrue(!plainParsed.bodyHTML.contains("sr-only"), "plain unordered list should not emit sr-only spans")
+    try assertTrue(!plainParsed.bodyHTML.contains("task-item"), "plain unordered list should not emit task-item classes")
+}
+
 func testMarkdownImagesPlaceholdersAndDataURI() throws {
     let md = """
     ![系统架构图](./docs/%E6%9E%B6%E6%9E%84.png)
@@ -969,6 +1024,7 @@ let cases: [(String, () throws -> Void)] = [
     ("testMarkdownHeadTextTruncationAndBOM", testMarkdownHeadTextTruncationAndBOM),
     ("testMarkdownFrontmatterAndNonFrontmatterRule", testMarkdownFrontmatterAndNonFrontmatterRule),
     ("testMarkdownGFMTablesTasksCalloutsAndCodeBlocks", testMarkdownGFMTablesTasksCalloutsAndCodeBlocks),
+    ("testMarkdownTaskListAccessibilityState", testMarkdownTaskListAccessibilityState),
     ("testMarkdownImagesPlaceholdersAndDataURI", testMarkdownImagesPlaceholdersAndDataURI),
     ("testMarkdownHTMLSanitizationAndTruncatedFenceHealing", testMarkdownHTMLSanitizationAndTruncatedFenceHealing),
     ("testArchivePathDecoderUTF8AndGBKFallback", testArchivePathDecoderUTF8AndGBKFallback),

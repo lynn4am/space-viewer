@@ -691,7 +691,8 @@ public enum MarkdownFormatter {
             }
 
             let checkboxSVG = task.checked ? Self.checkedBoxSVG : Self.uncheckedBoxSVG
-            out.append("<p class=\"task-line\">\(checkboxSVG)<span class=\"task-text\">")
+            let stateLabel = task.checked ? "Completed: " : "Incomplete: "
+            out.append("<p class=\"task-line\">\(checkboxSVG)<span class=\"task-text\"><span class=\"sr-only\">\(stateLabel)</span>")
             emitInlineRuns(runs, into: &out, isTopLevel: false)
             out.append("</span></p>\n")
 
