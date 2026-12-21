@@ -142,6 +142,377 @@ func testJSONLSingleLineByteCapTrimsUTF8Cleanly() throws {
     try assertTrue(parsed.records[1].isValidJSON, "second line should still parse cleanly")
 }
 
+func testJSONLEmptyDataAndWhitespaceReturnsNil() throws {
+    try assertTrue(JSONLFormatter.formatSingleJSON(data: Data()) == nil, "empty Data should return nil")
+    try assertTrue(JSONLFormatter.formatSingleJSON(data: Data("   \t\r\n  ".utf8)) == nil, "whitespace-only Data should return nil")
+}
+
+func testJSONLNestingUpToMaxDepthAndOverflow() throws {
+    let atLimit = String(repeating: "[", count: 64) + "1" + String(repeating: "]", count: 64)
+    let formatted = try unwrap(JSONLFormatter.formatSingleJSON(data: Data(atLimit.utf8), indent: 4), "depth 64 should succeed")
+    let expectedLeafLine = String(repeating: " ", count: 64 * 4) + "1"
+    try assertTrue(formatted.contains("\n\(expectedLeafLine)\n"), "leaf at depth 64 should have 256 leading spaces")
+
+    let overLimit = String(repeating: "[", count: 65) + "1" + String(repeating: "]", count: 65)
+    try assertTrue(JSONLFormatter.formatSingleJSON(data: Data(overLimit.utf8), indent: 4) == nil, "depth 65 should return nil")
+}
+
+func testJSONLCustomIndentsAndFallback() throws {
+    let nested = #"{"a":{"b":[1,2]}}"#
+
+    let zeroIndent = try unwrap(JSONLFormatter.formatSingleJSON(data: Data(nested.utf8), indent: 0), "indent 0")
+    try assertEqual(zeroIndent, "{\n\"a\": {\n\"b\": [\n1,\n2\n]\n}\n}")
+
+    let twoIndent = try unwrap(JSONLFormatter.formatSingleJSON(data: Data(nested.utf8), indent: 2), "indent 2")
+    try assertEqual(twoIndent, "{\n  \"a\": {\n    \"b\": [\n      1,\n      2\n    ]\n  }\n}")
+
+    // 30 levels * 10 spaces = 300 spaces (> 260 precomputed cache) exercises the fallback path.
+    let deepCustom = String(repeating: "[", count: 30) + "42" + String(repeating: "]", count: 30)
+    let deepFormatted = try unwrap(JSONLFormatter.formatSingleJSON(data: Data(deepCustom.utf8), indent: 10), "large custom indent")
+    let expectedDeepLeaf = String(repeating: " ", count: 300) + "42"
+    try assertTrue(deepFormatted.contains("\n\(expectedDeepLeaf)\n"), "leaf should have 300 leading spaces")
+}
+
+func testJSONLLiteralsAndInvalidLiterals() throws {
+    let input = #"{"t":true,"f":false,"n":null,"arr":[true,false,null]}"#
+    let formatted = try unwrap(JSONLFormatter.formatSingleJSON(data: Data(input.utf8), indent: 2), "literals")
+    let expected = """
+    {
+      "t": true,
+      "f": false,
+      "n": null,
+      "arr": [
+        true,
+        false,
+        null
+      ]
+    }
+    """
+    try assertEqual(formatted, expected)
+
+    for invalid in ["tru", "truee", "fals", "nul", "True", "NULL", "[true,]"] {
+        try assertTrue(
+            JSONLFormatter.formatSingleJSON(data: Data(invalid.utf8), indent: 4) == nil,
+            "invalid literal '\(invalid)' should return nil"
+        )
+    }
+}
+
+func testJSONLLongASCIIAndMultiByteUTF8Strings() throws {
+    let longASCII = String(repeating: "abcdefghij0123456789", count: 100)
+    let longUTF8 = String(repeating: "éñΩ中文测试🚀😀", count: 80)
+    let raw = #"{"ascii":"\#(longASCII)","utf8":"\#(longUTF8)","mixed":"prefix中文\nmiddle😀\/end\u4e2d\u6587\uD83D\uDE00","empty":""}"#
+    let formatted = try unwrap(JSONLFormatter.formatSingleJSON(data: Data(raw.utf8), indent: 4), "long strings")
+
+    try assertTrue(formatted.contains("\"ascii\": \"\(longASCII)\","), "should preserve long ASCII string")
+    try assertTrue(formatted.contains("\"utf8\": \"\(longUTF8)\","), "should preserve long multi-byte UTF-8 string")
+    try assertTrue(formatted.contains(#""mixed": "prefix中文\nmiddle😀/end中文😀","#), "should flush runs around escapes")
+    try assertTrue(formatted.contains(#""empty": """#), "should preserve empty string")
+}
+
+func testJSONLInvalidUTF8SequencesReturnNilAndFallback() throws {
+    let invalidPayloads: [(String, [UInt8])] = [
+        ("overlong 2-byte C0 80", [0x22, 0xC0, 0x80, 0x22]),
+        ("overlong 2-byte C1 BF", [0x22, 0xC1, 0xBF, 0x22]),
+        ("overlong 3-byte E0 80 80", [0x22, 0xE0, 0x80, 0x80, 0x22]),
+        ("overlong 3-byte E0 9F BF", [0x22, 0xE0, 0x9F, 0xBF, 0x22]),
+        ("overlong 4-byte F0 80 80 80", [0x22, 0xF0, 0x80, 0x80, 0x80, 0x22]),
+        ("overlong 4-byte F0 8F BF BF", [0x22, 0xF0, 0x8F, 0xBF, 0xBF, 0x22]),
+        ("lone continuation 80", [0x22, 0x80, 0x22]),
+        ("lone continuation BF", [0x22, 0xBF, 0x22]),
+        ("truncated 2-byte", [0x22, 0xC2, 0x22]),
+        ("truncated 3-byte", [0x22, 0xE6, 0xB1, 0x22]),
+        ("truncated 4-byte", [0x22, 0xF0, 0x9F, 0x98, 0x22]),
+        ("UTF-8 surrogate U+D800", [0x22, 0xED, 0xA0, 0x80, 0x22]),
+        ("UTF-8 surrogate U+DFFF", [0x22, 0xED, 0xBF, 0xBF, 0x22]),
+        ("above U+10FFFF F4 90 80 80", [0x22, 0xF4, 0x90, 0x80, 0x80, 0x22]),
+        ("invalid lead byte F5", [0x22, 0xF5, 0x80, 0x80, 0x80, 0x22])
+    ]
+
+    for (label, bytes) in invalidPayloads {
+        try assertTrue(
+            JSONLFormatter.formatSingleJSON(data: Data(bytes), indent: 4) == nil,
+            "invalid UTF-8 (\(label)) should return nil"
+        )
+    }
+
+    let badLineBytes = Data([0x7B, 0x22, 0x6B, 0x22, 0x3A, 0x22, 0xED, 0xA0, 0x80, 0x22, 0x7D]) // {"k":"<surrogate>"}
+    let head = HeadLinesResult(
+        lines: [
+            HeadLine(lineNumber: 1, data: badLineBytes, truncatedByLineLimit: false, truncatedBySizeLimit: false)
+        ],
+        totalFileSize: UInt64(badLineBytes.count),
+        bytesRead: badLineBytes.count,
+        stoppedByLineLimit: false,
+        stoppedBySizeLimit: false,
+        hasMoreData: false
+    )
+    let formatted = JSONLFormatter.format(head: head, fileName: "bad.jsonl", config: SpaceViewerConfig().effective())
+    try assertEqual(formatted.records.count, 1)
+    try assertEqual(formatted.invalidCount, 1)
+    try assertTrue(!formatted.records[0].isValidJSON, "invalid UTF-8 line should fall back to raw text")
+}
+
+func testJSONLOutputByteBudgetCapsDeeplyNestedArraysAndPreservesNormalFormatting() throws {
+    let tempDir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    // 1. ~128 KB deeply nested JSON array (64 levels of '[' with repeated '0,' elements)
+    let nestingDepth = 64
+    let targetBytes = 128 * 1024
+    let wrapperBytes = nestingDepth * 2 + 1
+    let repeatCount = max(1, (targetBytes - wrapperBytes) / 2)
+    let deepArray = String(repeating: "[", count: nestingDepth)
+        + String(repeating: "0,", count: repeatCount)
+        + "0"
+        + String(repeating: "]", count: nestingDepth)
+    let deepData = Data(deepArray.utf8)
+    let perLineCap = JSONLFormatter.defaultMaxOutputBytes(forLineByteCount: deepData.count)
+
+    try assertTrue(
+        JSONLFormatter.formatSingleJSON(data: deepData, indent: 4) == nil,
+        "128 KB depth-64 array should abort pretty-printing instead of expanding unboundedly"
+    )
+    try assertEqual(
+        JSONLFormatter.formatSingleJSONResult(data: deepData, indent: 4),
+        .outputLimitExceeded,
+        "128 KB depth-64 array should report outputLimitExceeded rather than invalidJSON"
+    )
+
+    // 2. loadAndFormat on 4 x 128 KB deeply nested lines (512 KB default budget)
+    let fileURL = tempDir.appendingPathComponent("deep_nested.jsonl")
+    let fourLines = Array(repeating: deepArray, count: 4).joined(separator: "\n") + "\n"
+    try Data(fourLines.utf8).write(to: fileURL)
+
+    let defaultConfig = SpaceViewerConfig.default.effective()
+    let totalBudget = JSONLFormatter.totalOutputBudgetBytes(for: defaultConfig)
+    let parsed = try JSONLFormatter.loadAndFormat(url: fileURL, config: defaultConfig)
+
+    try assertEqual(parsed.records.count, 4)
+    try assertEqual(parsed.invalidCount, 0, "budget fallback lines must not increment invalidCount")
+    var totalOutputBytes = 0
+    for record in parsed.records {
+        try assertTrue(record.fellBackByOutputLimit, "deeply nested line should mark fellBackByOutputLimit")
+        try assertTrue(
+            record.text.utf8.count <= perLineCap,
+            "per-line output (\(record.text.utf8.count)) must stay within per-line cap (\(perLineCap))"
+        )
+        totalOutputBytes += record.text.utf8.count
+    }
+    try assertTrue(
+        totalOutputBytes <= totalBudget,
+        "total preview output (\(totalOutputBytes)) must stay within total preview budget (\(totalBudget))"
+    )
+
+    let html = HTMLRenderer.renderJSONL(parsed, config: defaultConfig)
+    try assertTrue(html.contains("format budget exceeded"), "HTML should display format budget fallback note")
+    try assertTrue(!html.contains("Invalid JSON"), "HTML must not mislabel budget fallback as invalid JSON")
+
+    // 3. Cumulative preview output budget and hard 4 MB cap at max_size_kb = 16_384
+    let maxConfig = SpaceViewerConfig(maxLines: 100, maxSizeKB: 16_384).effective()
+    try assertEqual(
+        JSONLFormatter.totalOutputBudgetBytes(for: maxConfig),
+        JSONLFormatter.maxTotalOutputBytes,
+        "max_size_kb = 16_384 must stay capped at the 4 MB hard total output budget"
+    )
+
+    let smallConfig = SpaceViewerConfig(maxLines: 20, maxSizeKB: 64).effective()
+    let mediumArray = "[" + String(repeating: "0,", count: 35_000) + "0]"
+    let mediumData = Data(mediumArray.utf8)
+    let mediumLines = (1...6).map { idx in
+        HeadLine(lineNumber: idx, data: mediumData, truncatedByLineLimit: false, truncatedBySizeLimit: false)
+    }
+    let cumulativeParsed = JSONLFormatter.format(
+        head: HeadLinesResult(
+            lines: mediumLines,
+            totalFileSize: UInt64(mediumData.count * 6),
+            bytesRead: mediumData.count * 6,
+            stoppedByLineLimit: false,
+            stoppedBySizeLimit: false,
+            hasMoreData: false
+        ),
+        fileName: "cumulative.jsonl",
+        config: smallConfig
+    )
+    try assertEqual(cumulativeParsed.invalidCount, 0)
+    try assertTrue(cumulativeParsed.records[0].isValidJSON, "first line should pretty-print within cumulative budget")
+    try assertTrue(
+        cumulativeParsed.records.contains(where: { $0.fellBackByOutputLimit }),
+        "later lines should fall back once cumulative preview budget is exhausted"
+    )
+    let prettyPrintedBytes = cumulativeParsed.records
+        .filter(\.isValidJSON)
+        .reduce(0) { $0 + $1.text.utf8.count }
+    try assertTrue(
+        prettyPrintedBytes <= JSONLFormatter.totalOutputBudgetBytes(for: smallConfig),
+        "cumulative pretty-printed bytes (\(prettyPrintedBytes)) must stay within preview budget"
+    )
+
+    // 4. Normal JSONL records still pretty-print with 4-space indentation
+    let normalURL = tempDir.appendingPathComponent("normal.jsonl")
+    try Data("{\"a\":1,\"b\":[2,3]}\n".utf8).write(to: normalURL)
+    let normalParsed = try JSONLFormatter.loadAndFormat(url: normalURL, config: defaultConfig)
+    try assertEqual(normalParsed.records.count, 1)
+    try assertTrue(normalParsed.records[0].isValidJSON, "normal JSON should remain valid")
+    try assertTrue(!normalParsed.records[0].fellBackByOutputLimit, "normal JSON should not fall back")
+    try assertTrue(normalParsed.records[0].text.contains("    \"a\": 1,"), "normal JSON should keep 4-space indentation")
+    try assertTrue(normalParsed.records[0].text.contains("        2,"), "nested normal JSON should keep 4-space indentation")
+
+    // 5. PreviewSizeEstimator incremental newline scan handles >220 formatted lines cleanly
+    let manyElemArray = "[" + (1...300).map(String.init).joined(separator: ",") + "]"
+    let manyLine = HeadLine(lineNumber: 1, data: Data(manyElemArray.utf8), truncatedByLineLimit: false, truncatedBySizeLimit: false)
+    let manyParsed = JSONLFormatter.format(
+        head: HeadLinesResult(lines: [manyLine], totalFileSize: UInt64(manyElemArray.utf8.count), bytesRead: manyElemArray.utf8.count, stoppedByLineLimit: false, stoppedBySizeLimit: false, hasMoreData: false),
+        fileName: "many_lines.jsonl",
+        config: defaultConfig
+    )
+    let manySize = PreviewSizeEstimator.estimateJSONL(manyParsed, config: defaultConfig)
+    try assertEqual(manySize.height, 880.0, "300-line formatted JSONL should expand to max height without eager split")
+}
+
+func testStreamReaderCRLFSplitAcrossChunksAndBOMProbe() throws {
+    // 1. CRLF split across the 3-byte bomProbe boundary ("ab\r" + "\n{\"ok\":true}\r\n")
+    let bomPayload = Data("ab\r\n{\"ok\":true}\r\n".utf8)
+    var bomOffset = 0
+    let bomResult = try StreamReader.readHeadLines(
+        totalFileSize: UInt64(bomPayload.count),
+        maxLines: 10,
+        maxTotalBytes: 1024,
+        maxLineBytes: 256
+    ) { maxCount in
+        guard bomOffset < bomPayload.count else { return Data() }
+        let end = min(bomOffset + maxCount, bomPayload.count)
+        let chunk = bomPayload[bomOffset..<end]
+        bomOffset = end
+        return Data(chunk)
+    }
+    try assertEqual(bomResult.lines.count, 2)
+    try assertEqual(String(decoding: bomResult.lines[0].data, as: UTF8.self), "ab", "should strip CR across bomProbe boundary")
+    try assertEqual(String(decoding: bomResult.lines[1].data, as: UTF8.self), "{\"ok\":true}", "should strip trailing CR")
+    try assertTrue(!bomResult.lines[0].truncatedByLineLimit, "line 1 should not be truncated")
+    try assertTrue(!bomResult.lines[1].truncatedByLineLimit, "line 2 should not be truncated")
+
+    // 2. CRLF split across two 32 KB FileHandle chunks
+    let tempDir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let fileURL = tempDir.appendingPathComponent("crlf_chunk_boundary.jsonl")
+    var fileBytes = Data()
+    fileBytes.reserveCapacity(33_000)
+    let filler = Data("{\"i\":0}\n".utf8)
+    for _ in 0..<4095 {
+        fileBytes.append(filler)
+    }
+    fileBytes.append(Data("{\"k\":\"xy\"}\r\n".utf8))
+    fileBytes.append(Data("{\"after\":true}\n".utf8))
+    try fileBytes.write(to: fileURL)
+
+    let chunkResult = try StreamReader.readHeadLines(
+        url: fileURL,
+        maxLines: 5000,
+        maxTotalBytes: 64 * 1024,
+        maxLineBytes: 512
+    )
+    try assertEqual(chunkResult.lines.count, 4097)
+    try assertEqual(
+        String(decoding: chunkResult.lines[4095].data, as: UTF8.self),
+        "{\"k\":\"xy\"}",
+        "should strip CR when CRLF splits across 32 KB chunks"
+    )
+    try assertEqual(String(decoding: chunkResult.lines[4096].data, as: UTF8.self), "{\"after\":true}")
+    try assertTrue(!chunkResult.stoppedByLineLimit, "should not hit line limit")
+    try assertTrue(!chunkResult.stoppedBySizeLimit, "should not hit size limit")
+    try assertTrue(!chunkResult.hasMoreData, "should reach EOF cleanly")
+
+    // 3. StreamReader.readHeadText normalizes CRLF-only files using UTF-8 0x0D check
+    let crlfMDURL = tempDir.appendingPathComponent("crlf.md")
+    try Data("# Title\r\n\r\nLine 1\r\nLine 2\r\n".utf8).write(to: crlfMDURL)
+    let crlfText = try StreamReader.readHeadText(url: crlfMDURL, maxTotalBytes: 4096)
+    try assertTrue(!crlfText.text.utf8.contains(UInt8(ascii: "\r")), "readHeadText should normalize CRLF to LF")
+    try assertEqual(crlfText.text, "# Title\n\nLine 1\nLine 2\n")
+}
+
+func testStreamReaderExactPerLineLimitAndOverflow() throws {
+    let exactA = String(repeating: "a", count: 256)
+    let exactB = String(repeating: "b", count: 256)
+    let overC = String(repeating: "c", count: 257)
+    let payload = Data("\(exactA)\n\(exactB)\n\(overC)\n{\"tail\":1}\n".utf8)
+
+    var offset = 0
+    let result = try StreamReader.readHeadLines(
+        totalFileSize: UInt64(payload.count),
+        maxLines: 10,
+        maxTotalBytes: 4096,
+        maxLineBytes: 256
+    ) { maxCount in
+        guard offset < payload.count else { return Data() }
+        let step = min(maxCount, 64)
+        let end = min(offset + step, payload.count)
+        let chunk = payload[offset..<end]
+        offset = end
+        return Data(chunk)
+    }
+
+    try assertEqual(result.lines.count, 4)
+    try assertEqual(result.lines[0].data.count, 256)
+    try assertTrue(!result.lines[0].truncatedByLineLimit, "exact perLineLimit line must not be marked truncated")
+    try assertEqual(result.lines[1].data.count, 256)
+    try assertTrue(!result.lines[1].truncatedByLineLimit, "multi-chunk exact perLineLimit line must not be marked truncated")
+    try assertEqual(result.lines[2].data.count, 256)
+    try assertTrue(result.lines[2].truncatedByLineLimit, "perLineLimit + 1 line must be marked truncated")
+    try assertEqual(String(decoding: result.lines[3].data, as: UTF8.self), "{\"tail\":1}")
+    try assertTrue(!result.lines[3].truncatedByLineLimit, "line after truncated line must reset truncation state")
+}
+
+func testStreamReaderMaxTotalBytesCutAndMaxLinesMidChunkStop() throws {
+    let sizePayload = Data("{\"line\":1}\n{\"line\":2,\"payload\":\"abcdefghij\"}\n".utf8)
+    var sizeOffset = 0
+    let sizeResult = try StreamReader.readHeadLines(
+        totalFileSize: UInt64(sizePayload.count),
+        maxLines: 10,
+        maxTotalBytes: 25,
+        maxLineBytes: 256
+    ) { maxCount in
+        guard sizeOffset < sizePayload.count else { return Data() }
+        let end = min(sizeOffset + maxCount, sizePayload.count)
+        let chunk = sizePayload[sizeOffset..<end]
+        sizeOffset = end
+        return Data(chunk)
+    }
+
+    try assertEqual(sizeResult.lines.count, 2)
+    try assertEqual(sizeResult.bytesRead, 25)
+    try assertTrue(sizeResult.stoppedBySizeLimit, "should stop by maxTotalBytes")
+    try assertTrue(!sizeResult.stoppedByLineLimit, "should not stop by maxLines")
+    try assertTrue(sizeResult.hasMoreData, "should report hasMoreData")
+    try assertTrue(!sizeResult.lines[0].truncatedBySizeLimit, "complete first line should not be marked truncatedBySizeLimit")
+    try assertTrue(sizeResult.lines[1].truncatedBySizeLimit, "cut second line should be marked truncatedBySizeLimit")
+    try assertEqual(String(decoding: sizeResult.lines[1].data, as: UTF8.self), "{\"line\":2,\"pay")
+
+    let linePayload = Data("{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n{\"n\":4}\n".utf8)
+    var lineOffset = 0
+    let lineResult = try StreamReader.readHeadLines(
+        totalFileSize: UInt64(linePayload.count),
+        maxLines: 2,
+        maxTotalBytes: 1024,
+        maxLineBytes: 256
+    ) { maxCount in
+        guard lineOffset < linePayload.count else { return Data() }
+        let end = min(lineOffset + maxCount, linePayload.count)
+        let chunk = linePayload[lineOffset..<end]
+        lineOffset = end
+        return Data(chunk)
+    }
+
+    try assertEqual(lineResult.lines.count, 2)
+    try assertEqual(lineResult.bytesRead, 16, "bytesRead should stop right after the 2nd line's newline")
+    try assertTrue(lineResult.stoppedByLineLimit, "should stop by maxLines")
+    try assertTrue(!lineResult.stoppedBySizeLimit, "should not stop by maxTotalBytes")
+    try assertTrue(lineResult.hasMoreData, "leftover bytes in chunk must set hasMoreData")
+    try assertEqual(String(decoding: lineResult.lines[0].data, as: UTF8.self), "{\"n\":1}")
+    try assertEqual(String(decoding: lineResult.lines[1].data, as: UTF8.self), "{\"n\":2}")
+}
+
 func testMarkdownHeadTextTruncationAndBOM() throws {
     let tempDir = try makeTempDir()
     defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -257,6 +628,10 @@ func testMarkdownImagesPlaceholdersAndDataURI() throws {
     ![内联矢量](data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=)
 
     <p align="center"><img src="./logo.png" alt="项目徽标"></p>
+
+    <div><img src="./banner1.png" alt="第一张"><IMG SRC='./banner2.png' ALT='第二张'><img src=./banner3.png></div>
+
+    行内原始图片 <img src="./inline-badge.png" alt="内联徽标"> 文本。
     """
 
     let parsed = MarkdownFormatter.render(markdown: md, fileName: "images.md")
@@ -272,6 +647,10 @@ func testMarkdownImagesPlaceholdersAndDataURI() throws {
     try assertTrue(html.contains("<span class=\"img-card-kind\">Remote image</span>"), "should tag remote image")
     try assertTrue(html.contains("<img src=\"data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=\" alt=\"内联矢量\">"), "should render inline data URI image directly")
     try assertTrue(html.contains("<div class=\"img-card-title\">项目徽标</div>"), "should convert raw HTML <img> into placeholder card")
+    try assertTrue(html.contains("<div class=\"img-card-title\">第一张</div>"), "should extract double-quoted raw HTML <img>")
+    try assertTrue(html.contains("<div class=\"img-card-title\">第二张</div>"), "should extract single-quoted case-insensitive raw HTML <IMG>")
+    try assertTrue(html.contains("<div class=\"img-card-title\">banner3.png</div>"), "should extract unquoted raw HTML <img> and fall back to filename")
+    try assertTrue(html.contains("<span class=\"img-chip-label\">内联徽标</span>"), "should convert inline raw HTML <img> into compact chip")
 }
 
 func testMarkdownHTMLSanitizationAndTruncatedFenceHealing() throws {
@@ -408,6 +787,49 @@ func testMarkdownHTMLCommentStrippingEdgeCasesAndLinearTime() throws {
         elapsed < 5.0,
         "should strip 50,000 HTML comments in linear time (took \(String(format: "%.3f", elapsed))s)"
     )
+}
+
+func testMarkdownCommentsAndLineEndingNormalization() throws {
+    let multiCommentMD = """
+    <div><!-- first -->alpha<!--a--><!--b-->beta<!-- third --></div>
+
+    Separator paragraph.
+
+    <div><!-- c1 --><img src="./visible.png" alt="可见图"><!-- c2 --><!-- c3 --></div>
+    """
+    let multiParsed = MarkdownFormatter.render(markdown: multiCommentMD, fileName: "comments.md")
+    try assertTrue(multiParsed.bodyHTML.contains("&lt;div&gt;alphabeta&lt;/div&gt;"), "should strip multiple and adjacent HTML comments in one pass")
+    try assertTrue(!multiParsed.bodyHTML.contains("first") && !multiParsed.bodyHTML.contains("third"), "should remove all closed HTML comment payloads")
+    try assertTrue(!multiParsed.bodyHTML.contains("<!--") && !multiParsed.bodyHTML.contains("&lt;!--"), "should not leave comment markers behind")
+    try assertTrue(multiParsed.bodyHTML.contains("<div class=\"img-card-title\">可见图</div>"), "should still extract <img> surrounded by HTML comments")
+    try assertTrue(!multiParsed.bodyHTML.contains("c1") && !multiParsed.bodyHTML.contains("c2") && !multiParsed.bodyHTML.contains("c3"), "should strip comments around <img>")
+
+    let unclosedWithPrefix = MarkdownFormatter.render(
+        markdown: "<div>kept-before-unclosed<!-- trailing unclosed comment",
+        fileName: "unclosed.md"
+    )
+    try assertTrue(unclosedWithPrefix.bodyHTML.contains("kept-before-unclosed"), "should keep content before unclosed HTML comment")
+    try assertTrue(!unclosedWithPrefix.bodyHTML.contains("trailing unclosed comment"), "should strip trailing unclosed HTML comment")
+    try assertTrue(!unclosedWithPrefix.bodyHTML.contains("<!--") && !unclosedWithPrefix.bodyHTML.contains("&lt;!--"), "should strip unclosed comment opening marker")
+
+    let onlyUnclosed = MarkdownFormatter.render(markdown: "<!-- unclosed only", fileName: "only-unclosed.md")
+    try assertEqual(onlyUnclosed.bodyHTML, "", "should produce empty HTML for a block containing only an unclosed comment")
+
+    let lfMD = "---\ntitle: Line Endings\n---\n\n# Heading\n\nFirst paragraph.\n\n- item 1\n- item 2\n"
+    let crlfMD = lfMD.replacingOccurrences(of: "\n", with: "\r\n")
+    let crMD = lfMD.replacingOccurrences(of: "\n", with: "\r")
+
+    let lfParsed = MarkdownFormatter.render(markdown: lfMD, fileName: "lf.md")
+    let crlfParsed = MarkdownFormatter.render(markdown: crlfMD, fileName: "crlf.md")
+    let crParsed = MarkdownFormatter.render(markdown: crMD, fileName: "cr.md")
+
+    try assertEqual(lfParsed.frontmatter, [MarkdownFrontmatterEntry(key: "title", value: "Line Endings")], "LF frontmatter should parse")
+    try assertEqual(crlfParsed.frontmatter, lfParsed.frontmatter, "CRLF frontmatter should match LF")
+    try assertEqual(crParsed.frontmatter, lfParsed.frontmatter, "CR frontmatter should match LF")
+    try assertEqual(crlfParsed.bodyHTML, lfParsed.bodyHTML, "CRLF bodyHTML should match LF")
+    try assertEqual(crParsed.bodyHTML, lfParsed.bodyHTML, "CR bodyHTML should match LF")
+    try assertTrue(lfParsed.bodyHTML.contains("<h1>Heading</h1>"), "LF should render heading")
+    try assertTrue(lfParsed.bodyHTML.contains("item 1") && lfParsed.bodyHTML.contains("item 2"), "LF should render list items")
 }
 
 func runShell(_ command: String) throws {
@@ -1669,6 +2091,16 @@ let cases: [(String, () throws -> Void)] = [
     ("testJSONLPreservesKeyOrderUnescapesUnicodeAndKeepsSlashes", testJSONLPreservesKeyOrderUnescapesUnicodeAndKeepsSlashes),
     ("testJSONLMaxLinesAndMonochromeHTMLRendering", testJSONLMaxLinesAndMonochromeHTMLRendering),
     ("testJSONLSingleLineByteCapTrimsUTF8Cleanly", testJSONLSingleLineByteCapTrimsUTF8Cleanly),
+    ("testJSONLEmptyDataAndWhitespaceReturnsNil", testJSONLEmptyDataAndWhitespaceReturnsNil),
+    ("testJSONLNestingUpToMaxDepthAndOverflow", testJSONLNestingUpToMaxDepthAndOverflow),
+    ("testJSONLCustomIndentsAndFallback", testJSONLCustomIndentsAndFallback),
+    ("testJSONLLiteralsAndInvalidLiterals", testJSONLLiteralsAndInvalidLiterals),
+    ("testJSONLLongASCIIAndMultiByteUTF8Strings", testJSONLLongASCIIAndMultiByteUTF8Strings),
+    ("testJSONLInvalidUTF8SequencesReturnNilAndFallback", testJSONLInvalidUTF8SequencesReturnNilAndFallback),
+    ("testJSONLOutputByteBudgetCapsDeeplyNestedArraysAndPreservesNormalFormatting", testJSONLOutputByteBudgetCapsDeeplyNestedArraysAndPreservesNormalFormatting),
+    ("testStreamReaderCRLFSplitAcrossChunksAndBOMProbe", testStreamReaderCRLFSplitAcrossChunksAndBOMProbe),
+    ("testStreamReaderExactPerLineLimitAndOverflow", testStreamReaderExactPerLineLimitAndOverflow),
+    ("testStreamReaderMaxTotalBytesCutAndMaxLinesMidChunkStop", testStreamReaderMaxTotalBytesCutAndMaxLinesMidChunkStop),
     ("testMarkdownHeadTextTruncationAndBOM", testMarkdownHeadTextTruncationAndBOM),
     ("testMarkdownFrontmatterAndNonFrontmatterRule", testMarkdownFrontmatterAndNonFrontmatterRule),
     ("testMarkdownGFMTablesTasksCalloutsAndCodeBlocks", testMarkdownGFMTablesTasksCalloutsAndCodeBlocks),
@@ -1676,6 +2108,7 @@ let cases: [(String, () throws -> Void)] = [
     ("testMarkdownHTMLSanitizationAndTruncatedFenceHealing", testMarkdownHTMLSanitizationAndTruncatedFenceHealing),
     ("testMarkdownLinkSchemeAllowlist", testMarkdownLinkSchemeAllowlist),
     ("testMarkdownHTMLCommentStrippingEdgeCasesAndLinearTime", testMarkdownHTMLCommentStrippingEdgeCasesAndLinearTime),
+    ("testMarkdownCommentsAndLineEndingNormalization", testMarkdownCommentsAndLineEndingNormalization),
     ("testArchivePathDecoderUTF8AndGBKFallback", testArchivePathDecoderUTF8AndGBKFallback),
     ("testArchiveTreeBuilderSortingNoiseAndEncryptionPropagation", testArchiveTreeBuilderSortingNoiseAndEncryptionPropagation),
     ("testArchiveReaderZipTarTarGzAnd7zRealArchives", testArchiveReaderZipTarTarGzAnd7zRealArchives),

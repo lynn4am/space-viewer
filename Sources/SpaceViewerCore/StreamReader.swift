@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 public struct HeadLine: Sendable, Equatable {
     public let lineNumber: Int
@@ -154,26 +159,56 @@ public enum StreamReader {
         }
 
         func processSlice(_ slice: Data) {
-            var idx = slice.startIndex
-            while idx < slice.endIndex {
-                let byte = slice[idx]
-                bytesRead += 1
-                idx = slice.index(after: idx)
+            slice.withUnsafeBytes { rawBuffer in
+                guard let base = rawBuffer.baseAddress, rawBuffer.count > 0 else { return }
+                let count = rawBuffer.count
+                var offset = 0
 
-                if byte == 0x0A { // '\n'
-                    flushCurrentLine(truncatedBySize: false)
-                    if lines.count >= lineLimit {
-                        stoppedByLineLimit = true
-                        if idx < slice.endIndex {
-                            hasLeftoverInChunk = true
-                        }
-                        return
-                    }
-                } else {
-                    if currentLine.count < perLineLimit {
-                        currentLine.append(byte)
+                while offset < count {
+                    let remaining = count - offset
+                    let cursor = base.advanced(by: offset)
+                    let found = memchr(cursor, Int32(0x0A), remaining)
+
+                    let segmentLength: Int
+                    let foundNewline: Bool
+                    if let found {
+                        segmentLength = cursor.distance(to: UnsafeRawPointer(found))
+                        foundNewline = true
                     } else {
-                        currentLineTruncated = true
+                        segmentLength = remaining
+                        foundNewline = false
+                    }
+
+                    if segmentLength > 0 {
+                        let available = perLineLimit - currentLine.count
+                        if available > 0 {
+                            let toCopy = min(segmentLength, available)
+                            currentLine.append(
+                                cursor.assumingMemoryBound(to: UInt8.self),
+                                count: toCopy
+                            )
+                            if segmentLength > toCopy {
+                                currentLineTruncated = true
+                            }
+                        } else {
+                            currentLineTruncated = true
+                        }
+                    }
+
+                    if foundNewline {
+                        bytesRead += segmentLength + 1
+                        offset += segmentLength + 1
+                        flushCurrentLine(truncatedBySize: false)
+                        if lines.count >= lineLimit {
+                            stoppedByLineLimit = true
+                            if offset < count {
+                                hasLeftoverInChunk = true
+                            }
+                            return
+                        }
+                    } else {
+                        bytesRead += segmentLength
+                        offset += segmentLength
                     }
                 }
             }
@@ -289,7 +324,7 @@ public enum StreamReader {
         }
 
         var text = String(decoding: buffer, as: UTF8.self)
-        if text.contains("\r") {
+        if text.utf8.contains(UInt8(ascii: "\r")) {
             text = text
                 .replacingOccurrences(of: "\r\n", with: "\n")
                 .replacingOccurrences(of: "\r", with: "\n")

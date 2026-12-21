@@ -51,9 +51,14 @@ public enum MarkdownFormatter {
         stoppedBySizeLimit: Bool = false,
         hasMoreData: Bool = false
     ) -> MarkdownPreviewData {
-        let normalized = rawText
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
+        let normalized: String
+        if rawText.utf8.contains(UInt8(ascii: "\r")) {
+            normalized = rawText
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+        } else {
+            normalized = rawText
+        }
 
         let byteCount = bytesRead ?? normalized.utf8.count
         let totalSize = totalFileSize ?? UInt64(byteCount)
@@ -1050,12 +1055,18 @@ public enum MarkdownFormatter {
         let alt: String
     }
 
+    private static let imgRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"<img\b[^>]*>"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let attrRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\b(src|alt)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#,
+        options: [.caseInsensitive]
+    )
+
     private static func extractImageAttributes(from html: String) -> [ExtractedHTMLImage] {
-        guard let imgRegex = try? NSRegularExpression(pattern: #"<img\b[^>]*>"#, options: [.caseInsensitive]),
-              let attrRegex = try? NSRegularExpression(
-                  pattern: #"\b(src|alt)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#,
-                  options: [.caseInsensitive]
-              ) else {
+        guard let imgRegex = Self.imgRegex, let attrRegex = Self.attrRegex else {
             return []
         }
 

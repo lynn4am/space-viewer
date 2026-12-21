@@ -52,7 +52,7 @@ public enum HTMLRenderer {
             var hasOpenPre = false
 
             for record in data.records {
-                if record.isValidJSON && !record.truncatedByLineLimit && !record.truncatedBySizeLimit {
+                if record.isValidJSON && !record.truncatedByLineLimit && !record.truncatedBySizeLimit && !record.fellBackByOutputLimit {
                     if !hasOpenPre {
                         body.append("<pre class=\"code\">")
                         hasOpenPre = true
@@ -70,6 +70,8 @@ public enum HTMLRenderer {
                         note = "Line \(record.lineNumber) · Truncated at size limit"
                     } else if record.truncatedByLineLimit {
                         note = "Line \(record.lineNumber) · Truncated (line too long)"
+                    } else if record.fellBackByOutputLimit {
+                        note = "Line \(record.lineNumber) · Raw text (format budget exceeded)"
                     } else {
                         note = "Line \(record.lineNumber) · Invalid JSON (raw text)"
                     }
