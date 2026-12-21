@@ -142,6 +142,118 @@ func testJSONLSingleLineByteCapTrimsUTF8Cleanly() throws {
     try assertTrue(parsed.records[1].isValidJSON, "second line should still parse cleanly")
 }
 
+func testJSONLEmptyDataAndWhitespaceReturnsNil() throws {
+    try assertTrue(JSONLFormatter.formatSingleJSON(data: Data()) == nil, "empty Data should return nil")
+    try assertTrue(JSONLFormatter.formatSingleJSON(data: Data("   \t\r\n  ".utf8)) == nil, "whitespace-only Data should return nil")
+}
+
+func testJSONLNestingUpToMaxDepthAndOverflow() throws {
+    let atLimit = String(repeating: "[", count: 64) + "1" + String(repeating: "]", count: 64)
+    let formatted = try unwrap(JSONLFormatter.formatSingleJSON(data: Data(atLimit.utf8), indent: 4), "depth 64 should succeed")
+    let expectedLeafLine = String(repeating: " ", count: 64 * 4) + "1"
+    try assertTrue(formatted.contains("\n\(expectedLeafLine)\n"), "leaf at depth 64 should have 256 leading spaces")
+
+    let overLimit = String(repeating: "[", count: 65) + "1" + String(repeating: "]", count: 65)
+    try assertTrue(JSONLFormatter.formatSingleJSON(data: Data(overLimit.utf8), indent: 4) == nil, "depth 65 should return nil")
+}
+
+func testJSONLCustomIndentsAndFallback() throws {
+    let nested = #"{"a":{"b":[1,2]}}"#
+
+    let zeroIndent = try unwrap(JSONLFormatter.formatSingleJSON(data: Data(nested.utf8), indent: 0), "indent 0")
+    try assertEqual(zeroIndent, "{\n\"a\": {\n\"b\": [\n1,\n2\n]\n}\n}")
+
+    let twoIndent = try unwrap(JSONLFormatter.formatSingleJSON(data: Data(nested.utf8), indent: 2), "indent 2")
+    try assertEqual(twoIndent, "{\n  \"a\": {\n    \"b\": [\n      1,\n      2\n    ]\n  }\n}")
+
+    // 30 levels * 10 spaces = 300 spaces (> 260 precomputed cache) exercises the fallback path.
+    let deepCustom = String(repeating: "[", count: 30) + "42" + String(repeating: "]", count: 30)
+    let deepFormatted = try unwrap(JSONLFormatter.formatSingleJSON(data: Data(deepCustom.utf8), indent: 10), "large custom indent")
+    let expectedDeepLeaf = String(repeating: " ", count: 300) + "42"
+    try assertTrue(deepFormatted.contains("\n\(expectedDeepLeaf)\n"), "leaf should have 300 leading spaces")
+}
+
+func testJSONLLiteralsAndInvalidLiterals() throws {
+    let input = #"{"t":true,"f":false,"n":null,"arr":[true,false,null]}"#
+    let formatted = try unwrap(JSONLFormatter.formatSingleJSON(data: Data(input.utf8), indent: 2), "literals")
+    let expected = """
+    {
+      "t": true,
+      "f": false,
+      "n": null,
+      "arr": [
+        true,
+        false,
+        null
+      ]
+    }
+    """
+    try assertEqual(formatted, expected)
+
+    for invalid in ["tru", "truee", "fals", "nul", "True", "NULL", "[true,]"] {
+        try assertTrue(
+            JSONLFormatter.formatSingleJSON(data: Data(invalid.utf8), indent: 4) == nil,
+            "invalid literal '\(invalid)' should return nil"
+        )
+    }
+}
+
+func testJSONLLongASCIIAndMultiByteUTF8Strings() throws {
+    let longASCII = String(repeating: "abcdefghij0123456789", count: 100)
+    let longUTF8 = String(repeating: "éñΩ中文测试🚀😀", count: 80)
+    let raw = #"{"ascii":"\#(longASCII)","utf8":"\#(longUTF8)","mixed":"prefix中文\nmiddle😀\/end\u4e2d\u6587\uD83D\uDE00","empty":""}"#
+    let formatted = try unwrap(JSONLFormatter.formatSingleJSON(data: Data(raw.utf8), indent: 4), "long strings")
+
+    try assertTrue(formatted.contains("\"ascii\": \"\(longASCII)\","), "should preserve long ASCII string")
+    try assertTrue(formatted.contains("\"utf8\": \"\(longUTF8)\","), "should preserve long multi-byte UTF-8 string")
+    try assertTrue(formatted.contains(#""mixed": "prefix中文\nmiddle😀/end中文😀","#), "should flush runs around escapes")
+    try assertTrue(formatted.contains(#""empty": """#), "should preserve empty string")
+}
+
+func testJSONLInvalidUTF8SequencesReturnNilAndFallback() throws {
+    let invalidPayloads: [(String, [UInt8])] = [
+        ("overlong 2-byte C0 80", [0x22, 0xC0, 0x80, 0x22]),
+        ("overlong 2-byte C1 BF", [0x22, 0xC1, 0xBF, 0x22]),
+        ("overlong 3-byte E0 80 80", [0x22, 0xE0, 0x80, 0x80, 0x22]),
+        ("overlong 3-byte E0 9F BF", [0x22, 0xE0, 0x9F, 0xBF, 0x22]),
+        ("overlong 4-byte F0 80 80 80", [0x22, 0xF0, 0x80, 0x80, 0x80, 0x22]),
+        ("overlong 4-byte F0 8F BF BF", [0x22, 0xF0, 0x8F, 0xBF, 0xBF, 0x22]),
+        ("lone continuation 80", [0x22, 0x80, 0x22]),
+        ("lone continuation BF", [0x22, 0xBF, 0x22]),
+        ("truncated 2-byte", [0x22, 0xC2, 0x22]),
+        ("truncated 3-byte", [0x22, 0xE6, 0xB1, 0x22]),
+        ("truncated 4-byte", [0x22, 0xF0, 0x9F, 0x98, 0x22]),
+        ("UTF-8 surrogate U+D800", [0x22, 0xED, 0xA0, 0x80, 0x22]),
+        ("UTF-8 surrogate U+DFFF", [0x22, 0xED, 0xBF, 0xBF, 0x22]),
+        ("above U+10FFFF F4 90 80 80", [0x22, 0xF4, 0x90, 0x80, 0x80, 0x22]),
+        ("invalid lead byte F5", [0x22, 0xF5, 0x80, 0x80, 0x80, 0x22])
+    ]
+
+    for (label, bytes) in invalidPayloads {
+        try assertTrue(
+            JSONLFormatter.formatSingleJSON(data: Data(bytes), indent: 4) == nil,
+            "invalid UTF-8 (\(label)) should return nil"
+        )
+    }
+
+    // Verify JSONLFormatter.format falls back to raw text on invalid UTF-8
+    let badLineBytes = Data([0x7B, 0x22, 0x6B, 0x22, 0x3A, 0x22, 0xED, 0xA0, 0x80, 0x22, 0x7D]) // {"k":"<surrogate>"}
+    let head = HeadLinesResult(
+        lines: [
+            HeadLine(lineNumber: 1, data: badLineBytes, truncatedByLineLimit: false, truncatedBySizeLimit: false)
+        ],
+        totalFileSize: UInt64(badLineBytes.count),
+        bytesRead: badLineBytes.count,
+        stoppedByLineLimit: false,
+        stoppedBySizeLimit: false,
+        hasMoreData: false
+    )
+    let formatted = JSONLFormatter.format(head: head, fileName: "bad.jsonl", config: SpaceViewerConfig().effective())
+    try assertEqual(formatted.records.count, 1)
+    try assertEqual(formatted.invalidCount, 1)
+    try assertTrue(!formatted.records[0].isValidJSON, "invalid UTF-8 line should fall back to raw text")
+}
+
 func testMarkdownHeadTextTruncationAndBOM() throws {
     let tempDir = try makeTempDir()
     defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -966,6 +1078,12 @@ let cases: [(String, () throws -> Void)] = [
     ("testJSONLPreservesKeyOrderUnescapesUnicodeAndKeepsSlashes", testJSONLPreservesKeyOrderUnescapesUnicodeAndKeepsSlashes),
     ("testJSONLMaxLinesAndMonochromeHTMLRendering", testJSONLMaxLinesAndMonochromeHTMLRendering),
     ("testJSONLSingleLineByteCapTrimsUTF8Cleanly", testJSONLSingleLineByteCapTrimsUTF8Cleanly),
+    ("testJSONLEmptyDataAndWhitespaceReturnsNil", testJSONLEmptyDataAndWhitespaceReturnsNil),
+    ("testJSONLNestingUpToMaxDepthAndOverflow", testJSONLNestingUpToMaxDepthAndOverflow),
+    ("testJSONLCustomIndentsAndFallback", testJSONLCustomIndentsAndFallback),
+    ("testJSONLLiteralsAndInvalidLiterals", testJSONLLiteralsAndInvalidLiterals),
+    ("testJSONLLongASCIIAndMultiByteUTF8Strings", testJSONLLongASCIIAndMultiByteUTF8Strings),
+    ("testJSONLInvalidUTF8SequencesReturnNilAndFallback", testJSONLInvalidUTF8SequencesReturnNilAndFallback),
     ("testMarkdownHeadTextTruncationAndBOM", testMarkdownHeadTextTruncationAndBOM),
     ("testMarkdownFrontmatterAndNonFrontmatterRule", testMarkdownFrontmatterAndNonFrontmatterRule),
     ("testMarkdownGFMTablesTasksCalloutsAndCodeBlocks", testMarkdownGFMTablesTasksCalloutsAndCodeBlocks),
