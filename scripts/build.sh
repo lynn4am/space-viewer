@@ -40,6 +40,7 @@ swiftc -O -parse-as-library -application-extension \
   -sdk "$SDK_PATH" \
   -Xlinker -e -Xlinker _NSExtensionMain \
   -framework Foundation \
+  -framework NaturalLanguage \
   -framework QuickLookUI \
   -framework UniformTypeIdentifiers \
   "${CORE_SOURCES[@]}" \
@@ -52,6 +53,7 @@ swiftc -O -parse-as-library -application-extension \
   -sdk "$SDK_PATH" \
   -Xlinker -e -Xlinker _NSExtensionMain \
   -framework Foundation \
+  -framework NaturalLanguage \
   -framework QuickLookUI \
   -framework UniformTypeIdentifiers \
   "${CORE_SOURCES[@]}" \
@@ -64,6 +66,7 @@ swiftc -O -parse-as-library -application-extension \
   -sdk "$SDK_PATH" \
   -Xlinker -e -Xlinker _NSExtensionMain \
   -framework Foundation \
+  -framework NaturalLanguage \
   -framework QuickLookUI \
   -framework UniformTypeIdentifiers \
   "${CORE_SOURCES[@]}" \

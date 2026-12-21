@@ -48,13 +48,18 @@ public enum HTMLRenderer {
                 body.append("<div class=\"empty\">Empty file</div>")
             }
         } else {
+            let detectedLang = LanguageDetector.detectNonEnglishLanguage(
+                in: LanguageDetector.extractJSONLPlainText(records: data.records)
+            )
+            let langAttr = langAttribute(for: detectedLang)
+
             body.append("<main class=\"content\">")
             var hasOpenPre = false
 
             for record in data.records {
                 if record.isValidJSON && !record.truncatedByLineLimit && !record.truncatedBySizeLimit {
                     if !hasOpenPre {
-                        body.append("<pre class=\"code\">")
+                        body.append("<pre class=\"code\"\(langAttr)>")
                         hasOpenPre = true
                     } else {
                         body.append("\n")
@@ -75,7 +80,7 @@ public enum HTMLRenderer {
                     }
                     body.append("<div class=\"fallback\">")
                     body.append("<div class=\"note\">\(HTMLUtil.escape(note))</div>")
-                    body.append("<pre class=\"code\">\(HTMLUtil.escape(record.text))</pre>")
+                    body.append("<pre class=\"code\"\(langAttr)>\(HTMLUtil.escape(record.text))</pre>")
                     body.append("</div>")
                 }
             }
@@ -145,7 +150,17 @@ public enum HTMLRenderer {
                 body.append("<div class=\"note fallback-banner\">Markdown parse fallback · Showing raw text</div>\n")
             }
 
-            body.append(data.bodyHTML)
+            if !data.bodyHTML.isEmpty {
+                let detectedLang = LanguageDetector.detectNonEnglishLanguage(
+                    in: LanguageDetector.extractMarkdownPlainText(
+                        from: data.bodyHTML,
+                        includePreformatted: data.usedPlainTextFallback
+                    )
+                )
+                body.append("<div class=\"md-body\"\(langAttribute(for: detectedLang))>")
+                body.append(data.bodyHTML)
+                body.append("</div>")
+            }
 
             if data.hasMoreData {
                 let reason: String
@@ -311,7 +326,10 @@ public enum HTMLRenderer {
             }
         } else {
             let colCount = max(data.displayedColumnCount, 1)
-            body.append("<main class=\"csv-page\"><table class=\"csv-table\">")
+            let detectedLang = LanguageDetector.detectNonEnglishLanguage(
+                in: LanguageDetector.extractCSVPlainText(headers: data.headers, rows: data.rows)
+            )
+            body.append("<main class=\"csv-page\"><div class=\"csv-wrap\"\(langAttribute(for: detectedLang))><table class=\"csv-table\">")
 
             if let headers = data.headers {
                 body.append("<thead><tr>")
@@ -335,7 +353,7 @@ public enum HTMLRenderer {
                 }
                 body.append("</tr>")
             }
-            body.append("</tbody></table>")
+            body.append("</tbody></table></div>")
 
             var notes: [String] = []
             if let src = data.sourceDescription {
@@ -385,11 +403,18 @@ public enum HTMLRenderer {
         return wrapHTML(title: fileName, fontSize: SpaceViewerConstants.defaultFontSize, body: body)
     }
 
+    private static func langAttribute(for detectedLanguage: String?) -> String {
+        guard let tag = detectedLanguage, LanguageDetector.isValidBCP47Tag(tag) else {
+            return ""
+        }
+        return " lang=\"\(tag)\""
+    }
+
     private static func wrapHTML(title: String, fontSize: Int, body: String) -> String {
         let codeFontSize = max(11, fontSize - 1)
         return """
         <!doctype html>
-        <html lang="zh-CN">
+        <html lang="en">
         <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -474,7 +499,7 @@ public enum HTMLRenderer {
     private static func wrapMarkdownHTML(title: String, body: String) -> String {
         """
         <!doctype html>
-        <html lang="zh-CN">
+        <html lang="en">
         <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -528,6 +553,8 @@ public enum HTMLRenderer {
         }
         .markdown > :first-child { margin-top: 0; }
         .markdown > :last-child { margin-bottom: 0; }
+        .markdown .md-body > :first-child { margin-top: 0; }
+        .markdown .md-body > :last-child { margin-bottom: 0; }
 
         /* Headings */
         .markdown h1, .markdown h2, .markdown h3, .markdown h4, .markdown h5, .markdown h6 {
@@ -945,7 +972,7 @@ public enum HTMLRenderer {
     private static func wrapArchiveHTML(title: String, body: String) -> String {
         """
         <!doctype html>
-        <html lang="zh-CN">
+        <html lang="en">
         <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1106,7 +1133,7 @@ public enum HTMLRenderer {
         let tableFontSize = max(10, fontSize - 2)
         return """
         <!doctype html>
-        <html lang="zh-CN">
+        <html lang="en">
         <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">

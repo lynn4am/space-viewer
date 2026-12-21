@@ -960,6 +960,198 @@ func testPreviewSizeEstimatorContentHuggingAndBounds() throws {
     try assertEqual(csvSize.height, 880.0, "50-row CSV should open tall")
 }
 
+func testRootLangAttributeIsEnglishAcrossAllPreviewTypes() throws {
+    let config = SpaceViewerConfig.default.effective()
+
+    // 1. JSONL preview + empty JSONL
+    let jsonlLine = HeadLine(
+        lineNumber: 1,
+        data: Data(#"{"title":"Quick Look preview for JSON lines"}"#.utf8),
+        truncatedByLineLimit: false,
+        truncatedBySizeLimit: false
+    )
+    let jsonlData = JSONLFormatter.format(
+        head: HeadLinesResult(lines: [jsonlLine], totalFileSize: 44, bytesRead: 44, stoppedByLineLimit: false, stoppedBySizeLimit: false, hasMoreData: false),
+        fileName: "sample.jsonl",
+        config: config
+    )
+    let jsonlHTML = HTMLRenderer.renderJSONL(jsonlData, config: config)
+    try assertTrue(jsonlHTML.contains("<html lang=\"en\">"), "JSONL preview should set root lang=\"en\"")
+    try assertTrue(!jsonlHTML.contains("<html lang=\"zh-CN\">"), "JSONL preview must not emit zh-CN root lang")
+
+    let emptyJSONL = JSONLFormatter.format(
+        head: HeadLinesResult(lines: [], totalFileSize: 0, bytesRead: 0, stoppedByLineLimit: false, stoppedBySizeLimit: false, hasMoreData: false),
+        fileName: "empty.jsonl",
+        config: config
+    )
+    let emptyJSONLHTML = HTMLRenderer.renderJSONL(emptyJSONL, config: config)
+    try assertTrue(emptyJSONLHTML.contains("<html lang=\"en\">"), "Empty JSONL should set root lang=\"en\"")
+    try assertTrue(!emptyJSONLHTML.contains("class=\"code\" lang="), "Empty JSONL should omit inner lang")
+
+    // 2. Markdown preview + empty Markdown
+    let mdData = MarkdownFormatter.render(markdown: "# Overview\n\nThis is a concise English README document for SpaceViewer.", fileName: "README.md")
+    let mdHTML = HTMLRenderer.renderMarkdown(mdData, config: config)
+    try assertTrue(mdHTML.contains("<html lang=\"en\">"), "Markdown preview should set root lang=\"en\"")
+    try assertTrue(!mdHTML.contains("<html lang=\"zh-CN\">"), "Markdown preview must not emit zh-CN root lang")
+
+    let emptyMD = MarkdownFormatter.render(markdown: "", fileName: "empty.md")
+    let emptyMDHTML = HTMLRenderer.renderMarkdown(emptyMD, config: config)
+    try assertTrue(emptyMDHTML.contains("<html lang=\"en\">"), "Empty Markdown should set root lang=\"en\"")
+    try assertTrue(!emptyMDHTML.contains("md-body"), "Empty Markdown should stay in English empty state")
+
+    // 3. Archive preview
+    let archiveData = ArchivePreviewData(
+        fileName: "demo.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 1024,
+        nodes: [ArchiveTreeNode(name: "README.md", kind: .file, size: 512)],
+        fileCount: 1,
+        folderCount: 0,
+        encryptedFileCount: 0,
+        allEntriesEncrypted: false,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 1024,
+        singleStreamFilter: nil
+    )
+    let archiveHTML = HTMLRenderer.renderArchive(archiveData)
+    try assertTrue(archiveHTML.contains("<html lang=\"en\">"), "Archive preview should set root lang=\"en\"")
+    try assertTrue(!archiveHTML.contains("<html lang=\"zh-CN\">"), "Archive preview must not emit zh-CN root lang")
+
+    // 4. CSV preview
+    let csvText = "name,role,notes\nAlice,Engineer,Works on Quick Look preview rendering\n"
+    let csvData = CSVParser.parse(
+        head: HeadBytesResult(data: Data(csvText.utf8), totalFileSize: UInt64(csvText.utf8.count), bytesRead: csvText.utf8.count, truncatedBySizeLimit: false),
+        fileName: "team.csv",
+        config: config
+    )
+    let csvHTML = HTMLRenderer.renderCSV(csvData, config: config)
+    try assertTrue(csvHTML.contains("<html lang=\"en\">"), "CSV preview should set root lang=\"en\"")
+    try assertTrue(!csvHTML.contains("<html lang=\"zh-CN\">"), "CSV preview must not emit zh-CN root lang")
+
+    // 5. Error screen
+    let errorHTML = HTMLRenderer.renderError(fileName: "broken.jsonl", message: "Permission denied")
+    try assertTrue(errorHTML.contains("<html lang=\"en\">"), "Error screen should set root lang=\"en\"")
+    try assertTrue(!errorHTML.contains("<html lang=\"zh-CN\">"), "Error screen must not emit zh-CN root lang")
+    try assertTrue(!errorHTML.contains("lang=\"zh"), "Error screen must stay in English")
+}
+
+func testLanguageDetectionForMarkdownCSVAndJSONL() throws {
+    let config = SpaceViewerConfig.default.effective()
+
+    // BCP 47 validation guardrails
+    try assertTrue(LanguageDetector.isValidBCP47Tag("zh-Hans"), "zh-Hans should be valid BCP 47")
+    try assertTrue(LanguageDetector.isValidBCP47Tag("fr"), "fr should be valid BCP 47")
+    try assertTrue(LanguageDetector.isValidBCP47Tag("ja"), "ja should be valid BCP 47")
+    try assertTrue(!LanguageDetector.isValidBCP47Tag(""), "empty tag should be invalid")
+    try assertTrue(!LanguageDetector.isValidBCP47Tag("und"), "und should be rejected")
+    try assertTrue(!LanguageDetector.isValidBCP47Tag("zh_CN"), "underscore tag should be invalid")
+    try assertTrue(!LanguageDetector.isValidBCP47Tag("fr-"), "trailing hyphen should be invalid")
+
+    // English Markdown omits redundant inner lang attribute
+    let englishMD = MarkdownFormatter.render(
+        markdown: """
+        # Getting Started
+
+        SpaceViewer renders fast, bounded Quick Look previews for JSONL, Markdown, and archive files on macOS.
+        """,
+        fileName: "README.md"
+    )
+    let englishMDHTML = HTMLRenderer.renderMarkdown(englishMD, config: config)
+    try assertTrue(englishMDHTML.contains("<div class=\"md-body\">"), "English Markdown should omit redundant inner lang")
+
+    // Code-only Markdown omits inner lang attribute
+    let codeOnlyMD = MarkdownFormatter.render(
+        markdown: """
+        ```swift
+        struct Config {
+            let maxLines: Int = 100
+            let maxSizeKB: Int = 512
+        }
+        ```
+        """,
+        fileName: "snippet.md"
+    )
+    let codeOnlyHTML = HTMLRenderer.renderMarkdown(codeOnlyMD, config: config)
+    try assertTrue(codeOnlyHTML.contains("<div class=\"md-body\">"), "Code-only Markdown should omit inner lang")
+
+    // Chinese Markdown sets BCP 47 lang on .md-body
+    let chineseMD = MarkdownFormatter.render(
+        markdown: """
+        # 系统架构说明
+
+        这是一个面向 macOS 的轻量级快速预览扩展，用于在访达中直接查看大型文本与文档内容，同时保持极低的内存占用。
+        """,
+        fileName: "README-zh.md"
+    )
+    let chineseMDHTML = HTMLRenderer.renderMarkdown(chineseMD, config: config)
+    try assertTrue(chineseMDHTML.contains("<html lang=\"en\">"), "Chinese Markdown should keep English root lang")
+    try assertTrue(chineseMDHTML.contains("<div class=\"md-body\" lang=\"zh-Hans\">"), "Chinese Markdown should set lang=\"zh-Hans\" on .md-body")
+
+    // French Markdown sets BCP 47 lang on .md-body
+    let frenchMD = MarkdownFormatter.render(
+        markdown: """
+        # Présentation du projet
+
+        Cette application permet de prévisualiser rapidement des fichiers volumineux dans le Finder sur macOS sans charger tout le document en mémoire.
+        """,
+        fileName: "LISEZMOI.md"
+    )
+    let frenchMDHTML = HTMLRenderer.renderMarkdown(frenchMD, config: config)
+    try assertTrue(frenchMDHTML.contains("<html lang=\"en\">"), "French Markdown should keep English root lang")
+    try assertTrue(frenchMDHTML.contains("<div class=\"md-body\" lang=\"fr\">"), "French Markdown should set lang=\"fr\" on .md-body")
+
+    // Chinese CSV sets lang on .csv-wrap while English CSV omits inner lang
+    let chineseCSVText = "标题,作者,简介\n自然语言处理导论,张伟,本书系统介绍了现代自然语言处理的核心方法与工程实践。\n深度学习基础,李娜,面向工程实践的神经网络与模型训练指南。\n"
+    let chineseCSV = CSVParser.parse(
+        head: HeadBytesResult(data: Data(chineseCSVText.utf8), totalFileSize: UInt64(chineseCSVText.utf8.count), bytesRead: chineseCSVText.utf8.count, truncatedBySizeLimit: false),
+        fileName: "books.csv",
+        config: config
+    )
+    let chineseCSVHTML = HTMLRenderer.renderCSV(chineseCSV, config: config)
+    try assertTrue(chineseCSVHTML.contains("<div class=\"csv-wrap\" lang=\"zh-Hans\">"), "Chinese CSV should set lang=\"zh-Hans\" on .csv-wrap")
+
+    let englishCSVText = "title,author,summary\nSystems Programming,Alex Rivera,Practical guide to building fast native desktop utilities on macOS.\n"
+    let englishCSV = CSVParser.parse(
+        head: HeadBytesResult(data: Data(englishCSVText.utf8), totalFileSize: UInt64(englishCSVText.utf8.count), bytesRead: englishCSVText.utf8.count, truncatedBySizeLimit: false),
+        fileName: "books_en.csv",
+        config: config
+    )
+    let englishCSVHTML = HTMLRenderer.renderCSV(englishCSV, config: config)
+    try assertTrue(englishCSVHTML.contains("<div class=\"csv-wrap\">"), "English CSV should omit redundant inner lang on .csv-wrap")
+
+    // Chinese JSONL sets lang on .code while English JSONL omits inner lang
+    let chineseJSONLine = HeadLine(
+        lineNumber: 1,
+        data: Data(#"{"title":"系统架构说明","summary":"这是一个用于测试多语言自然语言检测的中文示例文档，内容清晰完整。"}"#.utf8),
+        truncatedByLineLimit: false,
+        truncatedBySizeLimit: false
+    )
+    let chineseJSONL = JSONLFormatter.format(
+        head: HeadLinesResult(lines: [chineseJSONLine], totalFileSize: 128, bytesRead: 128, stoppedByLineLimit: false, stoppedBySizeLimit: false, hasMoreData: false),
+        fileName: "zh.jsonl",
+        config: config
+    )
+    let chineseJSONLHTML = HTMLRenderer.renderJSONL(chineseJSONL, config: config)
+    try assertTrue(chineseJSONLHTML.contains("<pre class=\"code\" lang=\"zh-Hans\">"), "Chinese JSONL should set lang=\"zh-Hans\" on JSONL content")
+
+    let englishJSONLine = HeadLine(
+        lineNumber: 1,
+        data: Data(#"{"title":"Release Notes","summary":"This release improves accessibility for VoiceOver users previewing multilingual documents."}"#.utf8),
+        truncatedByLineLimit: false,
+        truncatedBySizeLimit: false
+    )
+    let englishJSONL = JSONLFormatter.format(
+        head: HeadLinesResult(lines: [englishJSONLine], totalFileSize: 128, bytesRead: 128, stoppedByLineLimit: false, stoppedBySizeLimit: false, hasMoreData: false),
+        fileName: "en.jsonl",
+        config: config
+    )
+    let englishJSONLHTML = HTMLRenderer.renderJSONL(englishJSONL, config: config)
+    try assertTrue(englishJSONLHTML.contains("<pre class=\"code\">"), "English JSONL should omit redundant inner lang")
+}
+
 let cases: [(String, () throws -> Void)] = [
     ("testConfigPartialAndFlexibleMaxSizeDecoding", testConfigPartialAndFlexibleMaxSizeDecoding),
     ("testConfigRoundTripSaveLoad", testConfigRoundTripSaveLoad),
@@ -979,7 +1171,9 @@ let cases: [(String, () throws -> Void)] = [
     ("testArchiveReaderSingleCompressedStreamsAndEdgeCases", testArchiveReaderSingleCompressedStreamsAndEdgeCases),
     ("testCSVParserQuotesGBKAndLimits", testCSVParserQuotesGBKAndLimits),
     ("testArchiveSingleFileJSONLZipAndCSVZip", testArchiveSingleFileJSONLZipAndCSVZip),
-    ("testPreviewSizeEstimatorContentHuggingAndBounds", testPreviewSizeEstimatorContentHuggingAndBounds)
+    ("testPreviewSizeEstimatorContentHuggingAndBounds", testPreviewSizeEstimatorContentHuggingAndBounds),
+    ("testRootLangAttributeIsEnglishAcrossAllPreviewTypes", testRootLangAttributeIsEnglishAcrossAllPreviewTypes),
+    ("testLanguageDetectionForMarkdownCSVAndJSONL", testLanguageDetectionForMarkdownCSVAndJSONL)
 ]
 
 var failed = 0
