@@ -960,6 +960,86 @@ func testPreviewSizeEstimatorContentHuggingAndBounds() throws {
     try assertEqual(csvSize.height, 880.0, "50-row CSV should open tall")
 }
 
+func testHTMLRendererEmitsStrictCSPInAllRenderers() throws {
+    let config = SpaceViewerConfig.default.effective()
+    let expectedPolicy = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none';"
+    let expectedMeta = "<meta http-equiv=\"Content-Security-Policy\" content=\"\(expectedPolicy)\">"
+
+    let jsonlLine = HeadLine(
+        lineNumber: 1,
+        data: Data(#"{"id":1,"ok":true}"#.utf8),
+        truncatedByLineLimit: false,
+        truncatedBySizeLimit: false
+    )
+    let jsonlData = JSONLFormatter.format(
+        head: HeadLinesResult(
+            lines: [jsonlLine],
+            totalFileSize: 18,
+            bytesRead: 18,
+            stoppedByLineLimit: false,
+            stoppedBySizeLimit: false,
+            hasMoreData: false
+        ),
+        fileName: "csp.jsonl",
+        config: config
+    )
+    let jsonlHTML = HTMLRenderer.renderJSONL(jsonlData, config: config)
+
+    let markdownData = MarkdownFormatter.render(markdown: "# Title\n\nBody", fileName: "csp.md")
+    let markdownHTML = HTMLRenderer.renderMarkdown(markdownData, config: config)
+
+    let archiveData = ArchivePreviewData(
+        fileName: "csp.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 128,
+        nodes: [ArchiveTreeNode(name: "README.md", kind: .file, size: 128)],
+        fileCount: 1,
+        folderCount: 0,
+        encryptedFileCount: 0,
+        allEntriesEncrypted: false,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 128,
+        singleStreamFilter: nil
+    )
+    let archiveHTML = HTMLRenderer.renderArchive(archiveData)
+
+    let csvText = "col1,col2\nval1,val2\n"
+    let csvData = CSVParser.parse(
+        head: HeadBytesResult(
+            data: Data(csvText.utf8),
+            totalFileSize: UInt64(csvText.utf8.count),
+            bytesRead: csvText.utf8.count,
+            truncatedBySizeLimit: false
+        ),
+        fileName: "csp.csv.zip",
+        config: config
+    )
+    let csvHTML = HTMLRenderer.renderCSV(csvData, config: config)
+
+    let errorHTML = HTMLRenderer.renderError(fileName: "broken.jsonl", message: "Read failed")
+
+    let renderedDocuments: [(String, String)] = [
+        ("renderJSONL", jsonlHTML),
+        ("renderMarkdown", markdownHTML),
+        ("renderArchive", archiveHTML),
+        ("renderCSV", csvHTML),
+        ("renderError", errorHTML)
+    ]
+
+    for (name, html) in renderedDocuments {
+        let headOpen = try unwrap(html.range(of: "<head>"), "\(name) should contain <head>")
+        let headClose = try unwrap(html.range(of: "</head>"), "\(name) should contain </head>")
+        let cspRange = try unwrap(html.range(of: expectedMeta), "\(name) should emit strict CSP meta tag")
+        try assertTrue(
+            cspRange.lowerBound >= headOpen.upperBound && cspRange.upperBound <= headClose.lowerBound,
+            "\(name) should emit CSP meta tag inside <head> before </head>"
+        )
+    }
+}
+
 let cases: [(String, () throws -> Void)] = [
     ("testConfigPartialAndFlexibleMaxSizeDecoding", testConfigPartialAndFlexibleMaxSizeDecoding),
     ("testConfigRoundTripSaveLoad", testConfigRoundTripSaveLoad),
@@ -979,7 +1059,8 @@ let cases: [(String, () throws -> Void)] = [
     ("testArchiveReaderSingleCompressedStreamsAndEdgeCases", testArchiveReaderSingleCompressedStreamsAndEdgeCases),
     ("testCSVParserQuotesGBKAndLimits", testCSVParserQuotesGBKAndLimits),
     ("testArchiveSingleFileJSONLZipAndCSVZip", testArchiveSingleFileJSONLZipAndCSVZip),
-    ("testPreviewSizeEstimatorContentHuggingAndBounds", testPreviewSizeEstimatorContentHuggingAndBounds)
+    ("testPreviewSizeEstimatorContentHuggingAndBounds", testPreviewSizeEstimatorContentHuggingAndBounds),
+    ("testHTMLRendererEmitsStrictCSPInAllRenderers", testHTMLRendererEmitsStrictCSPInAllRenderers)
 ]
 
 var failed = 0

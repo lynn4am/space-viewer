@@ -385,15 +385,28 @@ public enum HTMLRenderer {
         return wrapHTML(title: fileName, fontSize: SpaceViewerConstants.defaultFontSize, body: body)
     }
 
-    private static func wrapHTML(title: String, fontSize: Int, body: String) -> String {
-        let codeFontSize = max(11, fontSize - 1)
-        return """
+    private static let contentSecurityPolicy =
+        "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none';"
+
+    private static let contentSecurityPolicyMetaTag =
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"\(contentSecurityPolicy)\">"
+
+    private static func documentHead(title: String) -> String {
+        """
         <!doctype html>
         <html lang="zh-CN">
         <head>
         <meta charset="utf-8">
+        \(contentSecurityPolicyMetaTag)
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>\(HTMLUtil.escape(title))</title>
+        """
+    }
+
+    private static func wrapHTML(title: String, fontSize: Int, body: String) -> String {
+        let codeFontSize = max(11, fontSize - 1)
+        return """
+        \(documentHead(title: title))
         <style>
         :root {
             color-scheme: light dark;
@@ -473,12 +486,7 @@ public enum HTMLRenderer {
 
     private static func wrapMarkdownHTML(title: String, body: String) -> String {
         """
-        <!doctype html>
-        <html lang="zh-CN">
-        <head>
-        <meta charset="utf-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <title>\(HTMLUtil.escape(title))</title>
+        \(documentHead(title: title))
         <style>
         :root {
             color-scheme: light dark;
@@ -944,12 +952,7 @@ public enum HTMLRenderer {
 
     private static func wrapArchiveHTML(title: String, body: String) -> String {
         """
-        <!doctype html>
-        <html lang="zh-CN">
-        <head>
-        <meta charset="utf-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <title>\(HTMLUtil.escape(title))</title>
+        \(documentHead(title: title))
         <style>
         :root {
             color-scheme: light dark;
@@ -1105,12 +1108,7 @@ public enum HTMLRenderer {
     private static func wrapCSVHTML(title: String, fontSize: Int, body: String) -> String {
         let tableFontSize = max(10, fontSize - 2)
         return """
-        <!doctype html>
-        <html lang="zh-CN">
-        <head>
-        <meta charset="utf-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <title>\(HTMLUtil.escape(title))</title>
+        \(documentHead(title: title))
         <style>
         :root {
             color-scheme: light dark;
