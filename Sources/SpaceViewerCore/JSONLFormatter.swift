@@ -6,6 +6,29 @@ public struct FormattedJSONLine: Sendable, Equatable {
     public let isValidJSON: Bool
     public let truncatedByLineLimit: Bool
     public let truncatedBySizeLimit: Bool
+    public let fellBackByOutputLimit: Bool
+
+    public init(
+        lineNumber: Int,
+        text: String,
+        isValidJSON: Bool,
+        truncatedByLineLimit: Bool,
+        truncatedBySizeLimit: Bool,
+        fellBackByOutputLimit: Bool = false
+    ) {
+        self.lineNumber = lineNumber
+        self.text = text
+        self.isValidJSON = isValidJSON
+        self.truncatedByLineLimit = truncatedByLineLimit
+        self.truncatedBySizeLimit = truncatedBySizeLimit
+        self.fellBackByOutputLimit = fellBackByOutputLimit
+    }
+}
+
+public enum SingleJSONFormatResult: Sendable, Equatable {
+    case formatted(String)
+    case outputLimitExceeded
+    case invalidJSON
 }
 
 public struct JSONLPreviewData: Sendable {
@@ -23,6 +46,23 @@ public struct JSONLPreviewData: Sendable {
 }
 
 public enum JSONLFormatter {
+    public static let minPerLineOutputBytes = 256 * 1024
+    public static let maxPerLineOutputBytes = 1 * 1024 * 1024
+    public static let minTotalOutputBytes = 1 * 1024 * 1024
+    public static let maxTotalOutputBytes = 4 * 1024 * 1024
+
+    public static func defaultMaxOutputBytes(forLineByteCount byteCount: Int) -> Int {
+        let clampedInput = max(0, byteCount)
+        let scaled = clampedInput > maxPerLineOutputBytes / 4 ? maxPerLineOutputBytes : clampedInput * 4
+        return min(max(scaled, minPerLineOutputBytes), maxPerLineOutputBytes)
+    }
+
+    public static func totalOutputBudgetBytes(for config: EffectivePreviewConfig) -> Int {
+        let clampedInput = max(0, config.maxSizeBytes)
+        let scaled = clampedInput > maxTotalOutputBytes / 4 ? maxTotalOutputBytes : clampedInput * 4
+        return min(max(scaled, minTotalOutputBytes), maxTotalOutputBytes)
+    }
+
     public static func loadAndFormat(
         url: URL,
         config: EffectivePreviewConfig
@@ -48,34 +88,56 @@ public enum JSONLFormatter {
         records.reserveCapacity(head.lines.count)
         var invalidCount = 0
         var truncatedLineCount = 0
+        var remainingOutputBudget = totalOutputBudgetBytes(for: config)
 
         for line in head.lines {
             if line.truncatedByLineLimit || line.truncatedBySizeLimit {
                 truncatedLineCount += 1
             }
 
-            if let formatted = formatSingleJSON(data: line.data, indent: config.indent) {
+            let perLineCap = defaultMaxOutputBytes(forLineByteCount: line.data.count)
+            let lineBudget = min(perLineCap, remainingOutputBudget)
+
+            switch formatSingleJSONResult(data: line.data, indent: config.indent, maxOutputBytes: lineBudget) {
+            case .formatted(let formatted):
+                remainingOutputBudget = max(0, remainingOutputBudget - formatted.utf8.count)
                 records.append(
                     FormattedJSONLine(
                         lineNumber: line.lineNumber,
                         text: formatted,
                         isValidJSON: true,
                         truncatedByLineLimit: line.truncatedByLineLimit,
-                        truncatedBySizeLimit: line.truncatedBySizeLimit
+                        truncatedBySizeLimit: line.truncatedBySizeLimit,
+                        fellBackByOutputLimit: false
                     )
                 )
-            } else {
-                if !line.truncatedByLineLimit && !line.truncatedBySizeLimit {
-                    invalidCount += 1
-                }
+            case .outputLimitExceeded:
                 let raw = String(decoding: line.data, as: UTF8.self)
+                remainingOutputBudget = max(0, remainingOutputBudget - raw.utf8.count)
                 records.append(
                     FormattedJSONLine(
                         lineNumber: line.lineNumber,
                         text: raw,
                         isValidJSON: false,
                         truncatedByLineLimit: line.truncatedByLineLimit,
-                        truncatedBySizeLimit: line.truncatedBySizeLimit
+                        truncatedBySizeLimit: line.truncatedBySizeLimit,
+                        fellBackByOutputLimit: true
+                    )
+                )
+            case .invalidJSON:
+                if !line.truncatedByLineLimit && !line.truncatedBySizeLimit {
+                    invalidCount += 1
+                }
+                let raw = String(decoding: line.data, as: UTF8.self)
+                remainingOutputBudget = max(0, remainingOutputBudget - raw.utf8.count)
+                records.append(
+                    FormattedJSONLine(
+                        lineNumber: line.lineNumber,
+                        text: raw,
+                        isValidJSON: false,
+                        truncatedByLineLimit: line.truncatedByLineLimit,
+                        truncatedBySizeLimit: line.truncatedBySizeLimit,
+                        fellBackByOutputLimit: false
                     )
                 )
             }
@@ -99,10 +161,34 @@ public enum JSONLFormatter {
     /// Parses a single JSON value from UTF-8 bytes and emits cleanly pretty-printed text.
     /// Preserves exact key ordering, exact numeric lexemes, leaves `/` unescaped,
     /// and decodes printable Unicode escapes (e.g. Chinese / emoji).
-    /// Returns `nil` if input is not valid JSON.
-    public static func formatSingleJSON(data: Data, indent: Int = 4) -> String? {
+    /// Returns `nil` if input is not valid JSON or if pretty-printed output exceeds `maxOutputBytes`.
+    public static func formatSingleJSON(
+        data: Data,
+        indent: Int = 4,
+        maxOutputBytes: Int? = nil
+    ) -> String? {
+        if case .formatted(let formatted) = formatSingleJSONResult(
+            data: data,
+            indent: indent,
+            maxOutputBytes: maxOutputBytes
+        ) {
+            return formatted
+        }
+        return nil
+    }
+
+    public static func formatSingleJSONResult(
+        data: Data,
+        indent: Int = 4,
+        maxOutputBytes: Int? = nil
+    ) -> SingleJSONFormatResult {
         let bytes = [UInt8](data)
-        var parser = SinglePassJSONFormatter(bytes: bytes, indentWidth: max(0, indent))
+        let budget = maxOutputBytes ?? defaultMaxOutputBytes(forLineByteCount: bytes.count)
+        var parser = SinglePassJSONFormatter(
+            bytes: bytes,
+            indentWidth: max(0, indent),
+            maxOutputBytes: max(0, budget)
+        )
         return parser.run()
     }
 }
@@ -112,21 +198,31 @@ private struct SinglePassJSONFormatter {
     private var idx: Int = 0
     private let indentWidth: Int
     private let maxDepth: Int = 64
+    private let maxIndentDepth: Int = 16
+    private let maxOutputBytes: Int
     private var output: String = ""
+    private var outputByteCount: Int = 0
+    private var exceededOutputLimit: Bool = false
 
-    init(bytes: [UInt8], indentWidth: Int) {
+    init(bytes: [UInt8], indentWidth: Int, maxOutputBytes: Int) {
         self.bytes = bytes
         self.indentWidth = indentWidth
-        self.output.reserveCapacity(bytes.count + bytes.count / 2)
+        self.maxOutputBytes = maxOutputBytes
+        let initialCapacity = min(maxOutputBytes, bytes.count + bytes.count / 2)
+        if initialCapacity > 0 {
+            self.output.reserveCapacity(initialCapacity)
+        }
     }
 
-    mutating func run() -> String? {
+    mutating func run() -> SingleJSONFormatResult {
         skipWhitespace()
-        guard idx < bytes.count else { return nil }
-        guard parseValue(depth: 0) else { return nil }
+        guard idx < bytes.count else { return .invalidJSON }
+        guard parseValue(depth: 0) else {
+            return exceededOutputLimit ? .outputLimitExceeded : .invalidJSON
+        }
         skipWhitespace()
-        guard idx == bytes.count else { return nil }
-        return output
+        guard idx == bytes.count else { return .invalidJSON }
+        return .formatted(output)
     }
 
     private mutating func skipWhitespace() {
@@ -140,9 +236,39 @@ private struct SinglePassJSONFormatter {
         }
     }
 
-    private mutating func appendIndent(_ depth: Int) {
-        guard indentWidth > 0 && depth > 0 else { return }
-        output.append(String(repeating: " ", count: depth * indentWidth))
+    private mutating func append(_ string: String) -> Bool {
+        let added = string.utf8.count
+        guard added <= maxOutputBytes - outputByteCount else {
+            exceededOutputLimit = true
+            return false
+        }
+        output.append(string)
+        outputByteCount += added
+        return true
+    }
+
+    private mutating func append(scalar: UnicodeScalar) -> Bool {
+        let added = scalar.utf8.count
+        guard added <= maxOutputBytes - outputByteCount else {
+            exceededOutputLimit = true
+            return false
+        }
+        output.unicodeScalars.append(scalar)
+        outputByteCount += added
+        return true
+    }
+
+    private mutating func appendIndent(_ depth: Int) -> Bool {
+        guard indentWidth > 0 && depth > 0 else { return true }
+        let effectiveDepth = min(depth, maxIndentDepth)
+        let count = effectiveDepth * indentWidth
+        guard count <= maxOutputBytes - outputByteCount else {
+            exceededOutputLimit = true
+            return false
+        }
+        output.append(String(repeating: " ", count: count))
+        outputByteCount += count
+        return true
     }
 
     private mutating func parseValue(depth: Int) -> Bool {
@@ -177,29 +303,28 @@ private struct SinglePassJSONFormatter {
 
         if bytes[idx] == 0x7D { // '}'
             idx += 1
-            output.append("{}")
-            return true
+            return append("{}")
         }
 
-        output.append("{\n")
+        guard append("{\n") else { return false }
         var first = true
 
         while true {
             skipWhitespace()
             guard idx < bytes.count else { return false }
             if !first {
-                output.append(",\n")
+                guard append(",\n") else { return false }
             }
             first = false
 
-            appendIndent(depth + 1)
+            guard appendIndent(depth + 1) else { return false }
             guard bytes[idx] == 0x22 else { return false }
             guard parseString() else { return false }
 
             skipWhitespace()
             guard idx < bytes.count && bytes[idx] == 0x3A else { return false } // ':'
             idx += 1
-            output.append(": ")
+            guard append(": ") else { return false }
 
             guard parseValue(depth: depth + 1) else { return false }
 
@@ -210,10 +335,9 @@ private struct SinglePassJSONFormatter {
                 continue
             } else if bytes[idx] == 0x7D { // '}'
                 idx += 1
-                output.append("\n")
-                appendIndent(depth)
-                output.append("}")
-                return true
+                guard append("\n") else { return false }
+                guard appendIndent(depth) else { return false }
+                return append("}")
             } else {
                 return false
             }
@@ -227,22 +351,21 @@ private struct SinglePassJSONFormatter {
 
         if bytes[idx] == 0x5D { // ']'
             idx += 1
-            output.append("[]")
-            return true
+            return append("[]")
         }
 
-        output.append("[\n")
+        guard append("[\n") else { return false }
         var first = true
 
         while true {
             skipWhitespace()
             guard idx < bytes.count else { return false }
             if !first {
-                output.append(",\n")
+                guard append(",\n") else { return false }
             }
             first = false
 
-            appendIndent(depth + 1)
+            guard appendIndent(depth + 1) else { return false }
             guard parseValue(depth: depth + 1) else { return false }
 
             skipWhitespace()
@@ -252,10 +375,9 @@ private struct SinglePassJSONFormatter {
                 continue
             } else if bytes[idx] == 0x5D { // ']'
                 idx += 1
-                output.append("\n")
-                appendIndent(depth)
-                output.append("]")
-                return true
+                guard append("\n") else { return false }
+                guard appendIndent(depth) else { return false }
+                return append("]")
             } else {
                 return false
             }
@@ -265,28 +387,35 @@ private struct SinglePassJSONFormatter {
     private mutating func parseString() -> Bool {
         guard idx < bytes.count && bytes[idx] == 0x22 else { return false }
         idx += 1 // consume opening '"'
-        output.append("\"")
+        guard append("\"") else { return false }
 
         while idx < bytes.count {
             let b = bytes[idx]
             if b == 0x22 { // closing '"'
                 idx += 1
-                output.append("\"")
-                return true
+                return append("\"")
             } else if b == 0x5C { // '\'
                 idx += 1
                 guard idx < bytes.count else { return false }
                 let esc = bytes[idx]
                 idx += 1
                 switch esc {
-                case 0x22: output.append("\\\"")
-                case 0x5C: output.append("\\\\")
-                case 0x2F: output.append("/") // unescape \/ -> /
-                case 0x62: output.append("\\b")
-                case 0x66: output.append("\\f")
-                case 0x6E: output.append("\\n")
-                case 0x72: output.append("\\r")
-                case 0x74: output.append("\\t")
+                case 0x22:
+                    guard append("\\\"") else { return false }
+                case 0x5C:
+                    guard append("\\\\") else { return false }
+                case 0x2F:
+                    guard append("/") else { return false } // unescape \/ -> /
+                case 0x62:
+                    guard append("\\b") else { return false }
+                case 0x66:
+                    guard append("\\f") else { return false }
+                case 0x6E:
+                    guard append("\\n") else { return false }
+                case 0x72:
+                    guard append("\\r") else { return false }
+                case 0x74:
+                    guard append("\\t") else { return false }
                 case 0x75: // \uXXXX
                     guard let codeUnit = parseHex4() else { return false }
                     if (0xD800...0xDBFF).contains(codeUnit) {
@@ -297,17 +426,17 @@ private struct SinglePassJSONFormatter {
                             }
                             let combined = 0x10000 + ((UInt32(codeUnit) - 0xD800) << 10) + (UInt32(lowUnit) - 0xDC00)
                             if let scalar = UnicodeScalar(combined) {
-                                output.unicodeScalars.append(scalar)
+                                guard append(scalar: scalar) else { return false }
                             } else {
                                 return false
                             }
                         } else {
-                            output.append(String(format: "\\u%04x", codeUnit))
+                            guard append(String(format: "\\u%04x", codeUnit)) else { return false }
                         }
                     } else if (0xDC00...0xDFFF).contains(codeUnit) {
-                        output.append(String(format: "\\u%04x", codeUnit))
+                        guard append(String(format: "\\u%04x", codeUnit)) else { return false }
                     } else {
-                        appendDecodedScalar(codeUnit)
+                        guard appendDecodedScalar(codeUnit) else { return false }
                     }
                 default:
                     return false
@@ -315,7 +444,7 @@ private struct SinglePassJSONFormatter {
             } else if b < 0x20 {
                 return false
             } else if b < 0x80 {
-                output.unicodeScalars.append(UnicodeScalar(b))
+                guard append(scalar: UnicodeScalar(b)) else { return false }
                 idx += 1
             } else {
                 let seqStart = idx
@@ -332,7 +461,7 @@ private struct SinglePassJSONFormatter {
                 guard idx + expectedLen <= bytes.count else { return false }
                 let slice = bytes[seqStart..<(seqStart + expectedLen)]
                 guard let str = String(bytes: slice, encoding: .utf8) else { return false }
-                output.append(str)
+                guard append(str) else { return false }
                 idx += expectedLen
             }
         }
@@ -357,22 +486,22 @@ private struct SinglePassJSONFormatter {
         return value
     }
 
-    private mutating func appendDecodedScalar(_ codeUnit: UInt16) {
+    private mutating func appendDecodedScalar(_ codeUnit: UInt16) -> Bool {
         switch codeUnit {
-        case 0x22: output.append("\\\"")
-        case 0x5C: output.append("\\\\")
-        case 0x08: output.append("\\b")
-        case 0x0C: output.append("\\f")
-        case 0x0A: output.append("\\n")
-        case 0x0D: output.append("\\r")
-        case 0x09: output.append("\\t")
+        case 0x22: return append("\\\"")
+        case 0x5C: return append("\\\\")
+        case 0x08: return append("\\b")
+        case 0x0C: return append("\\f")
+        case 0x0A: return append("\\n")
+        case 0x0D: return append("\\r")
+        case 0x09: return append("\\t")
         case 0x00..<0x20, 0x7F:
-            output.append(String(format: "\\u%04x", codeUnit))
+            return append(String(format: "\\u%04x", codeUnit))
         default:
             if let scalar = UnicodeScalar(codeUnit) {
-                output.unicodeScalars.append(scalar)
+                return append(scalar: scalar)
             } else {
-                output.append(String(format: "\\u%04x", codeUnit))
+                return append(String(format: "\\u%04x", codeUnit))
             }
         }
     }
@@ -386,8 +515,7 @@ private struct SinglePassJSONFormatter {
             }
         }
         idx += litBytes.count
-        output.append(literal)
-        return true
+        return append(literal)
     }
 
     private mutating func parseNumber() -> Bool {
@@ -426,9 +554,13 @@ private struct SinglePassJSONFormatter {
             }
         }
 
+        let lexemeLen = idx - start
+        guard lexemeLen <= maxOutputBytes - outputByteCount else {
+            exceededOutputLimit = true
+            return false
+        }
         if let lexeme = String(bytes: bytes[start..<idx], encoding: .utf8) {
-            output.append(lexeme)
-            return true
+            return append(lexeme)
         }
         return false
     }

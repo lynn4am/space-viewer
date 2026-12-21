@@ -142,6 +142,123 @@ func testJSONLSingleLineByteCapTrimsUTF8Cleanly() throws {
     try assertTrue(parsed.records[1].isValidJSON, "second line should still parse cleanly")
 }
 
+func testJSONLOutputByteBudgetCapsDeeplyNestedArraysAndPreservesNormalFormatting() throws {
+    let tempDir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    // 1. ~128 KB deeply nested JSON array (64 levels of '[' with repeated '0,' elements)
+    let nestingDepth = 64
+    let targetBytes = 128 * 1024
+    let wrapperBytes = nestingDepth * 2 + 1 // 64 '[' + '0' + 64 ']'
+    let repeatCount = max(1, (targetBytes - wrapperBytes) / 2)
+    let deepArray = String(repeating: "[", count: nestingDepth)
+        + String(repeating: "0,", count: repeatCount)
+        + "0"
+        + String(repeating: "]", count: nestingDepth)
+    let deepData = Data(deepArray.utf8)
+    let perLineCap = JSONLFormatter.defaultMaxOutputBytes(forLineByteCount: deepData.count)
+
+    try assertTrue(
+        JSONLFormatter.formatSingleJSON(data: deepData, indent: 4) == nil,
+        "128 KB depth-64 array should abort pretty-printing instead of expanding unboundedly"
+    )
+    try assertEqual(
+        JSONLFormatter.formatSingleJSONResult(data: deepData, indent: 4),
+        .outputLimitExceeded,
+        "128 KB depth-64 array should report outputLimitExceeded rather than invalidJSON"
+    )
+
+    // 2. loadAndFormat on 4 x 128 KB deeply nested lines (512 KB default budget)
+    let fileURL = tempDir.appendingPathComponent("deep_nested.jsonl")
+    let fourLines = Array(repeating: deepArray, count: 4).joined(separator: "\n") + "\n"
+    try Data(fourLines.utf8).write(to: fileURL)
+
+    let defaultConfig = SpaceViewerConfig.default.effective()
+    let totalBudget = JSONLFormatter.totalOutputBudgetBytes(for: defaultConfig)
+    let parsed = try JSONLFormatter.loadAndFormat(url: fileURL, config: defaultConfig)
+
+    try assertEqual(parsed.records.count, 4)
+    try assertEqual(parsed.invalidCount, 0, "budget fallback lines must not increment invalidCount")
+    var totalOutputBytes = 0
+    for record in parsed.records {
+        try assertTrue(record.fellBackByOutputLimit, "deeply nested line should mark fellBackByOutputLimit")
+        try assertTrue(
+            record.text.utf8.count <= perLineCap,
+            "per-line output (\(record.text.utf8.count)) must stay within per-line cap (\(perLineCap))"
+        )
+        totalOutputBytes += record.text.utf8.count
+    }
+    try assertTrue(
+        totalOutputBytes <= totalBudget,
+        "total preview output (\(totalOutputBytes)) must stay within total preview budget (\(totalBudget))"
+    )
+
+    let html = HTMLRenderer.renderJSONL(parsed, config: defaultConfig)
+    try assertTrue(html.contains("format budget exceeded"), "HTML should display format budget fallback note")
+    try assertTrue(!html.contains("Invalid JSON"), "HTML must not mislabel budget fallback as invalid JSON")
+
+    // 3. Cumulative preview output budget and hard 4 MB cap at max_size_kb = 16_384
+    let maxConfig = SpaceViewerConfig(maxLines: 100, maxSizeKB: 16_384).effective()
+    try assertEqual(
+        JSONLFormatter.totalOutputBudgetBytes(for: maxConfig),
+        JSONLFormatter.maxTotalOutputBytes,
+        "max_size_kb = 16_384 must stay capped at the 4 MB hard total output budget"
+    )
+
+    let smallConfig = SpaceViewerConfig(maxLines: 20, maxSizeKB: 64).effective()
+    let mediumArray = "[" + String(repeating: "0,", count: 35_000) + "0]" // ~70 KB raw, ~245 KB pretty-printed (< 280 KB line cap)
+    let mediumData = Data(mediumArray.utf8)
+    let mediumLines = (1...6).map { idx in
+        HeadLine(lineNumber: idx, data: mediumData, truncatedByLineLimit: false, truncatedBySizeLimit: false)
+    }
+    let cumulativeParsed = JSONLFormatter.format(
+        head: HeadLinesResult(
+            lines: mediumLines,
+            totalFileSize: UInt64(mediumData.count * 6),
+            bytesRead: mediumData.count * 6,
+            stoppedByLineLimit: false,
+            stoppedBySizeLimit: false,
+            hasMoreData: false
+        ),
+        fileName: "cumulative.jsonl",
+        config: smallConfig
+    )
+    try assertEqual(cumulativeParsed.invalidCount, 0)
+    try assertTrue(cumulativeParsed.records[0].isValidJSON, "first line should pretty-print within cumulative budget")
+    try assertTrue(
+        cumulativeParsed.records.contains(where: { $0.fellBackByOutputLimit }),
+        "later lines should fall back once cumulative preview budget is exhausted"
+    )
+    let prettyPrintedBytes = cumulativeParsed.records
+        .filter(\.isValidJSON)
+        .reduce(0) { $0 + $1.text.utf8.count }
+    try assertTrue(
+        prettyPrintedBytes <= JSONLFormatter.totalOutputBudgetBytes(for: smallConfig),
+        "cumulative pretty-printed bytes (\(prettyPrintedBytes)) must stay within preview budget"
+    )
+
+    // 4. Normal JSONL records still pretty-print with 4-space indentation
+    let normalURL = tempDir.appendingPathComponent("normal.jsonl")
+    try Data("{\"a\":1,\"b\":[2,3]}\n".utf8).write(to: normalURL)
+    let normalParsed = try JSONLFormatter.loadAndFormat(url: normalURL, config: defaultConfig)
+    try assertEqual(normalParsed.records.count, 1)
+    try assertTrue(normalParsed.records[0].isValidJSON, "normal JSON should remain valid")
+    try assertTrue(!normalParsed.records[0].fellBackByOutputLimit, "normal JSON should not fall back")
+    try assertTrue(normalParsed.records[0].text.contains("    \"a\": 1,"), "normal JSON should keep 4-space indentation")
+    try assertTrue(normalParsed.records[0].text.contains("        2,"), "nested normal JSON should keep 4-space indentation")
+
+    // 5. PreviewSizeEstimator incremental newline scan handles >220 formatted lines cleanly
+    let manyElemArray = "[" + (1...300).map(String.init).joined(separator: ",") + "]"
+    let manyLine = HeadLine(lineNumber: 1, data: Data(manyElemArray.utf8), truncatedByLineLimit: false, truncatedBySizeLimit: false)
+    let manyParsed = JSONLFormatter.format(
+        head: HeadLinesResult(lines: [manyLine], totalFileSize: UInt64(manyElemArray.utf8.count), bytesRead: manyElemArray.utf8.count, stoppedByLineLimit: false, stoppedBySizeLimit: false, hasMoreData: false),
+        fileName: "many_lines.jsonl",
+        config: defaultConfig
+    )
+    let manySize = PreviewSizeEstimator.estimateJSONL(manyParsed, config: defaultConfig)
+    try assertEqual(manySize.height, 880.0, "300-line formatted JSONL should expand to max height without eager split")
+}
+
 func testMarkdownHeadTextTruncationAndBOM() throws {
     let tempDir = try makeTempDir()
     defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -966,6 +1083,7 @@ let cases: [(String, () throws -> Void)] = [
     ("testJSONLPreservesKeyOrderUnescapesUnicodeAndKeepsSlashes", testJSONLPreservesKeyOrderUnescapesUnicodeAndKeepsSlashes),
     ("testJSONLMaxLinesAndMonochromeHTMLRendering", testJSONLMaxLinesAndMonochromeHTMLRendering),
     ("testJSONLSingleLineByteCapTrimsUTF8Cleanly", testJSONLSingleLineByteCapTrimsUTF8Cleanly),
+    ("testJSONLOutputByteBudgetCapsDeeplyNestedArraysAndPreservesNormalFormatting", testJSONLOutputByteBudgetCapsDeeplyNestedArraysAndPreservesNormalFormatting),
     ("testMarkdownHeadTextTruncationAndBOM", testMarkdownHeadTextTruncationAndBOM),
     ("testMarkdownFrontmatterAndNonFrontmatterRule", testMarkdownFrontmatterAndNonFrontmatterRule),
     ("testMarkdownGFMTablesTasksCalloutsAndCodeBlocks", testMarkdownGFMTablesTasksCalloutsAndCodeBlocks),

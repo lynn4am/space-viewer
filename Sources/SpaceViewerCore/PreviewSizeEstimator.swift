@@ -84,25 +84,32 @@ public enum PreviewSizeEstimator {
         sampledLineWidths.reserveCapacity(min(220, parsed.records.count * 12))
         var maxLinePx = 0.0
         var fallbackCount = 0
-        var totalRawLines = 0
         var stoppedSamplingEarly = false
 
         for record in parsed.records {
-            if !record.isValidJSON || record.truncatedByLineLimit || record.truncatedBySizeLimit {
+            if !record.isValidJSON || record.truncatedByLineLimit || record.truncatedBySizeLimit || record.fellBackByOutputLimit {
                 fallbackCount += 1
             }
 
-            let lines = record.text.split(separator: "\n", omittingEmptySubsequences: false)
-            for line in lines {
-                totalRawLines += 1
-                if sampledLineWidths.count < maxWidthSampleLines {
-                    let w = measureMonospace(line, fontSize: fontPx)
-                    sampledLineWidths.append(w)
-                    if w > maxLinePx {
-                        maxLinePx = w
-                    }
-                } else {
+            let text = record.text
+            var lineStart = text.startIndex
+            while true {
+                if sampledLineWidths.count >= maxWidthSampleLines {
                     stoppedSamplingEarly = true
+                    break
+                }
+
+                let newlineIdx = text[lineStart..<text.endIndex].firstIndex(of: "\n")
+                let lineEnd = newlineIdx ?? text.endIndex
+                let w = measureMonospace(text[lineStart..<lineEnd], fontSize: fontPx)
+                sampledLineWidths.append(w)
+                if w > maxLinePx {
+                    maxLinePx = w
+                }
+
+                if let newlineIdx {
+                    lineStart = text.index(after: newlineIdx)
+                } else {
                     break
                 }
             }
