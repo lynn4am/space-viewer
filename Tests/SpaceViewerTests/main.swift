@@ -257,6 +257,10 @@ func testMarkdownImagesPlaceholdersAndDataURI() throws {
     ![内联矢量](data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=)
 
     <p align="center"><img src="./logo.png" alt="项目徽标"></p>
+
+    <div><img src="./banner1.png" alt="第一张"><IMG SRC='./banner2.png' ALT='第二张'><img src=./banner3.png></div>
+
+    行内原始图片 <img src="./inline-badge.png" alt="内联徽标"> 文本。
     """
 
     let parsed = MarkdownFormatter.render(markdown: md, fileName: "images.md")
@@ -272,6 +276,10 @@ func testMarkdownImagesPlaceholdersAndDataURI() throws {
     try assertTrue(html.contains("<span class=\"img-card-kind\">Remote image</span>"), "should tag remote image")
     try assertTrue(html.contains("<img src=\"data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=\" alt=\"内联矢量\">"), "should render inline data URI image directly")
     try assertTrue(html.contains("<div class=\"img-card-title\">项目徽标</div>"), "should convert raw HTML <img> into placeholder card")
+    try assertTrue(html.contains("<div class=\"img-card-title\">第一张</div>"), "should extract double-quoted raw HTML <img>")
+    try assertTrue(html.contains("<div class=\"img-card-title\">第二张</div>"), "should extract single-quoted case-insensitive raw HTML <IMG>")
+    try assertTrue(html.contains("<div class=\"img-card-title\">banner3.png</div>"), "should extract unquoted raw HTML <img> and fall back to filename")
+    try assertTrue(html.contains("<span class=\"img-chip-label\">内联徽标</span>"), "should convert inline raw HTML <img> into compact chip")
 }
 
 func testMarkdownHTMLSanitizationAndTruncatedFenceHealing() throws {
@@ -303,6 +311,50 @@ func testMarkdownHTMLSanitizationAndTruncatedFenceHealing() throws {
     try assertTrue(html.contains("&lt;script&gt;"), "should escape unsafe <script> tags")
     try assertTrue(html.contains("<div class=\"code-lang\">python</div>"), "should heal truncated unclosed code fence")
     try assertTrue(html.contains("Showing first 64 KB"), "should show subtle truncation footnote")
+}
+
+func testMarkdownCommentsAndLineEndingNormalization() throws {
+    // 1. Multiple comments in one HTML block + adjacent comments + commented block with <img>
+    let multiCommentMD = """
+    <div><!-- first -->alpha<!--a--><!--b-->beta<!-- third --></div>
+
+    <div><!-- c1 --><img src="./visible.png" alt="可见图"><!-- c2 --><!-- c3 --></div>
+    """
+    let multiParsed = MarkdownFormatter.render(markdown: multiCommentMD, fileName: "comments.md")
+    try assertTrue(multiParsed.bodyHTML.contains("&lt;div&gt;alphabeta&lt;/div&gt;"), "should strip multiple and adjacent HTML comments in one pass")
+    try assertTrue(!multiParsed.bodyHTML.contains("first") && !multiParsed.bodyHTML.contains("third"), "should remove all closed HTML comment payloads")
+    try assertTrue(!multiParsed.bodyHTML.contains("<!--"), "should not leave comment markers behind")
+    try assertTrue(multiParsed.bodyHTML.contains("<div class=\"img-card-title\">可见图</div>"), "should still extract <img> surrounded by HTML comments")
+    try assertTrue(!multiParsed.bodyHTML.contains("c1") && !multiParsed.bodyHTML.contains("c2") && !multiParsed.bodyHTML.contains("c3"), "should strip comments around <img>")
+
+    // 2. Unclosed trailing HTML comments
+    let unclosedWithPrefix = MarkdownFormatter.render(
+        markdown: "<div>kept-before-unclosed<!-- trailing unclosed comment",
+        fileName: "unclosed.md"
+    )
+    try assertTrue(unclosedWithPrefix.bodyHTML.contains("kept-before-unclosed"), "should keep content before unclosed HTML comment")
+    try assertTrue(!unclosedWithPrefix.bodyHTML.contains("trailing unclosed comment"), "should strip trailing unclosed HTML comment")
+    try assertTrue(!unclosedWithPrefix.bodyHTML.contains("<!--"), "should strip unclosed comment opening marker")
+
+    let onlyUnclosed = MarkdownFormatter.render(markdown: "<!-- unclosed only", fileName: "only-unclosed.md")
+    try assertEqual(onlyUnclosed.bodyHTML, "", "should produce empty HTML for a block containing only an unclosed comment")
+
+    // 3. CRLF, CR, and LF inputs passed directly to MarkdownFormatter.render
+    let lfMD = "---\ntitle: Line Endings\n---\n\n# Heading\n\nFirst paragraph.\n\n- item 1\n- item 2\n"
+    let crlfMD = lfMD.replacingOccurrences(of: "\n", with: "\r\n")
+    let crMD = lfMD.replacingOccurrences(of: "\n", with: "\r")
+
+    let lfParsed = MarkdownFormatter.render(markdown: lfMD, fileName: "lf.md")
+    let crlfParsed = MarkdownFormatter.render(markdown: crlfMD, fileName: "crlf.md")
+    let crParsed = MarkdownFormatter.render(markdown: crMD, fileName: "cr.md")
+
+    try assertEqual(lfParsed.frontmatter, [MarkdownFrontmatterEntry(key: "title", value: "Line Endings")], "LF frontmatter should parse")
+    try assertEqual(crlfParsed.frontmatter, lfParsed.frontmatter, "CRLF frontmatter should match LF")
+    try assertEqual(crParsed.frontmatter, lfParsed.frontmatter, "CR frontmatter should match LF")
+    try assertEqual(crlfParsed.bodyHTML, lfParsed.bodyHTML, "CRLF bodyHTML should match LF")
+    try assertEqual(crParsed.bodyHTML, lfParsed.bodyHTML, "CR bodyHTML should match LF")
+    try assertTrue(lfParsed.bodyHTML.contains("<h1>Heading</h1>"), "LF should render heading")
+    try assertTrue(lfParsed.bodyHTML.contains("item 1") && lfParsed.bodyHTML.contains("item 2"), "LF should render list items")
 }
 
 func runShell(_ command: String) throws {
@@ -971,6 +1023,7 @@ let cases: [(String, () throws -> Void)] = [
     ("testMarkdownGFMTablesTasksCalloutsAndCodeBlocks", testMarkdownGFMTablesTasksCalloutsAndCodeBlocks),
     ("testMarkdownImagesPlaceholdersAndDataURI", testMarkdownImagesPlaceholdersAndDataURI),
     ("testMarkdownHTMLSanitizationAndTruncatedFenceHealing", testMarkdownHTMLSanitizationAndTruncatedFenceHealing),
+    ("testMarkdownCommentsAndLineEndingNormalization", testMarkdownCommentsAndLineEndingNormalization),
     ("testArchivePathDecoderUTF8AndGBKFallback", testArchivePathDecoderUTF8AndGBKFallback),
     ("testArchiveTreeBuilderSortingNoiseAndEncryptionPropagation", testArchiveTreeBuilderSortingNoiseAndEncryptionPropagation),
     ("testArchiveReaderZipTarTarGzAnd7zRealArchives", testArchiveReaderZipTarTarGzAnd7zRealArchives),

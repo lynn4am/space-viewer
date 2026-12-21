@@ -51,9 +51,14 @@ public enum MarkdownFormatter {
         stoppedBySizeLimit: Bool = false,
         hasMoreData: Bool = false
     ) -> MarkdownPreviewData {
-        let normalized = rawText
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
+        let normalized: String
+        if rawText.utf8.contains(UInt8(ascii: "\r")) {
+            normalized = rawText
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+        } else {
+            normalized = rawText
+        }
 
         let byteCount = bytesRead ?? normalized.utf8.count
         let totalSize = totalFileSize ?? UInt64(byteCount)
@@ -1000,16 +1005,25 @@ public enum MarkdownFormatter {
     }
 
     private static func stripHTMLComments(_ input: String) -> String {
-        var result = input
-        while let start = result.range(of: "<!--") {
-            if let end = result.range(of: "-->", range: start.upperBound..<result.endIndex) {
-                result.removeSubrange(start.lowerBound..<end.upperBound)
-            } else {
-                result.removeSubrange(start.lowerBound..<result.endIndex)
-                break
-            }
+        guard var start = input.range(of: "<!--") else {
+            return input
         }
-        return result
+
+        var result = ""
+        var cursor = input.startIndex
+
+        while true {
+            result.append(contentsOf: input[cursor..<start.lowerBound])
+            guard let end = input.range(of: "-->", range: start.upperBound..<input.endIndex) else {
+                return result
+            }
+            cursor = end.upperBound
+            guard let nextStart = input.range(of: "<!--", range: cursor..<input.endIndex) else {
+                result.append(contentsOf: input[cursor..<input.endIndex])
+                return result
+            }
+            start = nextStart
+        }
     }
 
     /// Accepts strictly bare `<tag>` or `</tag>` with zero attributes from `safeInlineHTMLTags`.
@@ -1034,12 +1048,18 @@ public enum MarkdownFormatter {
         let alt: String
     }
 
+    private static let imgRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"<img\b[^>]*>"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let attrRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\b(src|alt)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#,
+        options: [.caseInsensitive]
+    )
+
     private static func extractImageAttributes(from html: String) -> [ExtractedHTMLImage] {
-        guard let imgRegex = try? NSRegularExpression(pattern: #"<img\b[^>]*>"#, options: [.caseInsensitive]),
-              let attrRegex = try? NSRegularExpression(
-                  pattern: #"\b(src|alt)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#,
-                  options: [.caseInsensitive]
-              ) else {
+        guard let imgRegex = Self.imgRegex, let attrRegex = Self.attrRegex else {
             return []
         }
 
