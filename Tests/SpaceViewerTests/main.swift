@@ -615,6 +615,47 @@ func testMarkdownGFMTablesTasksCalloutsAndCodeBlocks() throws {
     try assertTrue(html.contains("let ok = 1 &lt; 2 &amp;&amp; true"), "should escape code block contents")
 }
 
+func testMarkdownTaskListAccessibilityState() throws {
+    let md = """
+    - [x] Ship release notes
+    - [X] Verify uppercase marker
+    - [ ] Update screenshots
+      - [x] Nested completed subtask
+      - [ ] Nested incomplete subtask
+
+    Regular list:
+
+    - Plain bullet item
+    - Another plain item
+    """
+
+    let parsed = MarkdownFormatter.render(markdown: md, fileName: "tasks.md")
+    let html = HTMLRenderer.renderMarkdown(parsed, config: SpaceViewerConfig.default.effective())
+
+    try assertTrue(
+        html.contains("class=\"task-box is-checked\"") && html.contains("role=\"img\" aria-label=\"Completed\""),
+        "checked task checkbox SVG should expose role=img and aria-label=Completed"
+    )
+    try assertTrue(
+        html.contains("class=\"task-box\"") && html.contains("role=\"img\" aria-label=\"Incomplete\""),
+        "unchecked task checkbox SVG should expose role=img and aria-label=Incomplete"
+    )
+    try assertEqual(countOccurrences(of: "aria-label=\"Completed\"", in: html), 3, "should mark [x], [X], and nested completed tasks")
+    try assertEqual(countOccurrences(of: "aria-label=\"Incomplete\"", in: html), 2, "should mark top-level and nested incomplete tasks")
+    try assertTrue(
+        html.contains("<span class=\"task-text\">Ship release notes</span>"),
+        "task text span should remain clean for copy-paste and size estimation without injected sr-only text"
+    )
+    try assertTrue(
+        html.contains("<li><p>Plain bullet item</p>\n</li>"),
+        "regular unordered list items should remain unchanged without task wrappers"
+    )
+
+    let plainParsed = MarkdownFormatter.render(markdown: "- First item\n- Second item\n", fileName: "plain.md")
+    try assertTrue(!plainParsed.bodyHTML.contains("aria-label=\"Completed\""), "plain unordered list should not emit task completion labels")
+    try assertTrue(!plainParsed.bodyHTML.contains("task-item"), "plain unordered list should not emit task-item classes")
+}
+
 func testMarkdownImagesPlaceholdersAndDataURI() throws {
     let md = """
     ![系统架构图](./docs/%E6%9E%B6%E6%9E%84.png)
@@ -983,6 +1024,8 @@ func testArchiveReaderZipTarTarGzAnd7zRealArchives() throws {
 
         let html = HTMLRenderer.renderArchive(data)
         try assertTrue(html.contains("<details class=\"folder\" open>"), "\(name) should render collapsible details tree")
+        try assertTrue(html.contains("min-height: 26px;"), "\(name) archive rows and folder summaries should meet >=24px target size")
+        try assertTrue(html.contains(".folder > summary:focus-visible"), "\(name) archive folder summaries should define focus-visible outline")
         try assertTrue(html.contains("中文目录"), "\(name) should preserve Chinese directory name")
         try assertTrue(html.contains("说明.txt"), "\(name) should preserve Chinese file name")
         try assertTrue(!html.contains("__MACOSX"), "\(name) should hide __MACOSX")
@@ -1057,6 +1100,69 @@ func testArchiveReaderWindowsGBKAndEncryptedZip() throws {
     )
     let hdrHTML = HTMLRenderer.renderArchive(hdrEnc)
     try assertTrue(hdrHTML.contains("Directory listing is encrypted and cannot be previewed"), "header-encrypted archive should show clean notice")
+}
+
+func testArchiveHTMLDeduplicatesSVGSymbols() throws {
+    let tree = ArchivePreviewData(
+        fileName: "bundle.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 8192,
+        nodes: [
+            ArchiveTreeNode(
+                name: "src",
+                kind: .directory,
+                children: [
+                    ArchiveTreeNode(name: "main.swift", kind: .file, size: 1024),
+                    ArchiveTreeNode(name: "secret.key", kind: .file, size: 256, isEncrypted: true),
+                    ArchiveTreeNode(name: "latest", kind: .symlink(target: "main.swift"), size: 10)
+                ]
+            ),
+            ArchiveTreeNode(name: "empty_dir", kind: .directory),
+            ArchiveTreeNode(name: "README.md", kind: .file, size: 512)
+        ],
+        fileCount: 4,
+        folderCount: 2,
+        encryptedFileCount: 1,
+        allEntriesEncrypted: false,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 8192,
+        singleStreamFilter: nil
+    )
+
+    let html = HTMLRenderer.renderArchive(tree)
+    try assertTrue(html.contains("<svg class=\"svg-sprite\" aria-hidden=\"true\"><defs>"), "should emit zero-size CSS hidden SVG symbol sprite")
+    try assertTrue(!html.contains("style=\"display:none\""), "should avoid display:none on SVG sprite for WebKit compatibility")
+    try assertEqual(countOccurrences(of: "<symbol id=\"sv-icon-chevron\"", in: html), 1, "chevron symbol should be defined once")
+    try assertEqual(countOccurrences(of: "<symbol id=\"sv-icon-folder\"", in: html), 1, "folder symbol should be defined once")
+    try assertEqual(countOccurrences(of: "<symbol id=\"sv-icon-file\"", in: html), 1, "file symbol should be defined once")
+
+    try assertEqual(countOccurrences(of: "<use href=\"#sv-icon-chevron\"/>", in: html), 1, "non-empty folder should reference chevron symbol once")
+    try assertEqual(countOccurrences(of: "<use href=\"#sv-icon-folder\"/>", in: html), 2, "each folder row should reference folder symbol")
+    try assertEqual(countOccurrences(of: "<use href=\"#sv-icon-file\"/>", in: html), 4, "each file and symlink row should reference file symbol")
+    try assertEqual(countOccurrences(of: "<path d=", in: html), 4, "SVG paths should only appear in the shared symbol definitions")
+
+    let emptyArchive = ArchivePreviewData(
+        fileName: "empty.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 22,
+        nodes: [],
+        fileCount: 0,
+        folderCount: 0,
+        encryptedFileCount: 0,
+        allEntriesEncrypted: false,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 22,
+        singleStreamFilter: nil
+    )
+    let emptyHTML = HTMLRenderer.renderArchive(emptyArchive)
+    try assertEqual(countOccurrences(of: "<symbol id=\"sv-icon-chevron\"", in: emptyHTML), 1, "empty archive should include shared sprite once")
+    try assertEqual(countOccurrences(of: "<use href=\"#sv-icon-", in: emptyHTML), 0, "empty archive should emit no icon <use> references")
 }
 
 func testArchiveReaderBoundedLimitsAndStreamBudget() throws {
@@ -1306,6 +1412,9 @@ func testCSVParserQuotesGBKAndLimits() throws {
 
     let html = HTMLRenderer.renderCSV(parsed, config: config)
     try assertTrue(html.contains("<table class=\"csv-table\">"), "should render monochrome CSV table")
+    try assertTrue(html.contains("scroll-padding-top: 44px;"), "should set scroll-padding-top for sticky CSV header")
+    try assertTrue(html.contains("min-height: 24px;") && html.contains("min-width: 24px;"), "should enforce 24x24px minimum target size on CSV disclosure summary")
+    try assertTrue(html.contains(".cell-expand summary:focus-visible"), "should define focus-visible outline on CSV disclosure summary")
     try assertTrue(html.contains("cell-expand"), "should render details expansion for truncated cell")
     try assertTrue(html.contains("From archive: table.csv"), "should include archive origin footnote")
     try assertTrue(html.contains("Showing 3 of 4 columns"), "should mention clipped columns in footnote")
@@ -2075,6 +2184,16 @@ func testHTMLRendererIterativeRenderDepthAndByteBudget() throws {
         countOccurrences(of: "</details>", in: depthCappedHTML),
         "depth-capped HTML details tags should remain balanced"
     )
+    try assertEqual(
+        countOccurrences(of: "<ul ", in: depthCappedHTML),
+        countOccurrences(of: "</ul>", in: depthCappedHTML),
+        "depth-capped HTML ul tags should remain balanced"
+    )
+    try assertEqual(
+        countOccurrences(of: "<li ", in: depthCappedHTML),
+        countOccurrences(of: "</li>", in: depthCappedHTML),
+        "depth-capped HTML li tags should remain balanced"
+    )
 
     let byteCappedHTML = HTMLRenderer.renderArchive(syntheticDeep, maxDepth: 64, maxHTMLBytes: 2048)
     try assertTrue(byteCappedHTML.contains("Preview truncated at HTML size limit"), "HTML byte budget should add footnote")
@@ -2083,6 +2202,121 @@ func testHTMLRendererIterativeRenderDepthAndByteBudget() throws {
         countOccurrences(of: "</details>", in: byteCappedHTML),
         "byte-capped HTML should close all open details tags cleanly"
     )
+    try assertEqual(
+        countOccurrences(of: "<ul ", in: byteCappedHTML),
+        countOccurrences(of: "</ul>", in: byteCappedHTML),
+        "byte-capped HTML should close all open ul tags cleanly"
+    )
+    try assertEqual(
+        countOccurrences(of: "<li ", in: byteCappedHTML),
+        countOccurrences(of: "</li>", in: byteCappedHTML),
+        "byte-capped HTML should close all open li tags cleanly"
+    )
+}
+
+func testAccessibleColorTokensAcrossAllWrappers() throws {
+    let config = SpaceViewerConfig.default.effective()
+
+    let jsonlData = JSONLFormatter.format(
+        head: HeadLinesResult(lines: [], totalFileSize: 0, bytesRead: 0, stoppedByLineLimit: false, stoppedBySizeLimit: false, hasMoreData: false),
+        fileName: "empty.jsonl",
+        config: config
+    )
+    let markdownData = MarkdownFormatter.render(markdown: "# Title\n", fileName: "demo.md")
+    let archiveData = ArchivePreviewData(
+        fileName: "empty.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 0,
+        nodes: [],
+        fileCount: 0,
+        folderCount: 0,
+        encryptedFileCount: 0,
+        allEntriesEncrypted: false,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 1,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 0,
+        singleStreamFilter: nil
+    )
+    let csvData = CSVParser.parse(
+        head: HeadBytesResult(data: Data(), totalFileSize: 0, bytesRead: 0, truncatedBySizeLimit: false),
+        fileName: "empty.csv.zip",
+        config: config
+    )
+
+    let renders: [(String, String)] = [
+        ("JSONL", HTMLRenderer.renderJSONL(jsonlData, config: config)),
+        ("Markdown", HTMLRenderer.renderMarkdown(markdownData, config: config)),
+        ("Archive", HTMLRenderer.renderArchive(archiveData)),
+        ("CSV", HTMLRenderer.renderCSV(csvData, config: config)),
+        ("Error", HTMLRenderer.renderError(fileName: "broken.zip", message: "Unable to read archive"))
+    ]
+
+    for (name, html) in renders {
+        try assertTrue(html.contains("--muted: #6e6e73;"), "\(name) should use WCAG AA light-mode --muted token")
+        try assertTrue(html.contains("--muted: #98989d;"), "\(name) should use WCAG AA dark-mode --muted token")
+        try assertTrue(!html.contains("#86868b"), "\(name) should not contain legacy low-contrast light --muted color")
+        try assertTrue(!html.contains("#8e8e93"), "\(name) should not contain legacy low-contrast dark --muted color")
+        try assertTrue(!html.contains("opacity: 0.85"), "\(name) should not dim .empty .sub with opacity: 0.85")
+    }
+}
+
+func testArchiveHTMLUsesNativeDisclosureAndListSemantics() throws {
+    let nodes: [ArchiveTreeNode] = [
+        ArchiveTreeNode(name: "empty_dir", kind: .directory),
+        ArchiveTreeNode(
+            name: "src",
+            kind: .directory,
+            children: [
+                ArchiveTreeNode(
+                    name: "nested",
+                    kind: .directory,
+                    children: [
+                        ArchiveTreeNode(name: "deep.swift", kind: .file, size: 512)
+                    ]
+                ),
+                ArchiveTreeNode(name: "main.swift", kind: .file, size: 1024),
+                ArchiveTreeNode(name: "secret.key", kind: .file, size: 64, isEncrypted: true)
+            ]
+        ),
+        ArchiveTreeNode(name: "README.md", kind: .file, size: 2048),
+        ArchiveTreeNode(name: "latest", kind: .symlink(target: "src/main.swift"), size: 14)
+    ]
+
+    let data = ArchivePreviewData(
+        fileName: "project.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 4096,
+        nodes: nodes,
+        fileCount: 4,
+        folderCount: 3,
+        encryptedFileCount: 1,
+        allEntriesEncrypted: false,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 4096,
+        singleStreamFilter: nil
+    )
+
+    let html = HTMLRenderer.renderArchive(data)
+
+    try assertTrue(!html.contains("role=\"tree\""), "archive HTML should not use role=\"tree\"")
+    try assertTrue(!html.contains("role=\"treeitem\""), "archive HTML should not use role=\"treeitem\"")
+    try assertTrue(!html.contains("role=\"group\""), "archive HTML should not use role=\"group\"")
+
+    try assertTrue(html.contains("<ul class=\"tree\">"), "archive container should use semantic <ul>")
+    try assertTrue(html.contains("<ul class=\"children\">"), "nested folder children should use semantic <ul>")
+    try assertTrue(html.contains("<li class=\"tree-item\"><details class=\"folder\" open>"), "expandable folders should live inside <li> with native <details>")
+    try assertTrue(html.contains("<summary class=\"row row-folder\">"), "folder summary should preserve native implicit disclosure role")
+    try assertTrue(html.contains("<li class=\"tree-item\"><div class=\"row row-folder-empty\">"), "empty folders should render inside <li>")
+    try assertTrue(html.contains("<li class=\"tree-item\"><div class=\"row row-file\">"), "files should render inside <li>")
+    try assertTrue(html.contains("<li class=\"tree-item\"><div class=\"row row-file row-symlink\">"), "symlinks should render inside <li>")
+
+    try assertTrue(html.contains("list-style: none;"), "CSS should reset default list bullets")
+    try assertEqual(countOccurrences(of: ".folder > summary:focus-visible", in: html), 1, "CSS should define a single deduplicated focus-visible rule")
 }
 
 let cases: [(String, () throws -> Void)] = [
@@ -2104,6 +2338,7 @@ let cases: [(String, () throws -> Void)] = [
     ("testMarkdownHeadTextTruncationAndBOM", testMarkdownHeadTextTruncationAndBOM),
     ("testMarkdownFrontmatterAndNonFrontmatterRule", testMarkdownFrontmatterAndNonFrontmatterRule),
     ("testMarkdownGFMTablesTasksCalloutsAndCodeBlocks", testMarkdownGFMTablesTasksCalloutsAndCodeBlocks),
+    ("testMarkdownTaskListAccessibilityState", testMarkdownTaskListAccessibilityState),
     ("testMarkdownImagesPlaceholdersAndDataURI", testMarkdownImagesPlaceholdersAndDataURI),
     ("testMarkdownHTMLSanitizationAndTruncatedFenceHealing", testMarkdownHTMLSanitizationAndTruncatedFenceHealing),
     ("testMarkdownLinkSchemeAllowlist", testMarkdownLinkSchemeAllowlist),
@@ -2113,6 +2348,7 @@ let cases: [(String, () throws -> Void)] = [
     ("testArchiveTreeBuilderSortingNoiseAndEncryptionPropagation", testArchiveTreeBuilderSortingNoiseAndEncryptionPropagation),
     ("testArchiveReaderZipTarTarGzAnd7zRealArchives", testArchiveReaderZipTarTarGzAnd7zRealArchives),
     ("testArchiveReaderWindowsGBKAndEncryptedZip", testArchiveReaderWindowsGBKAndEncryptedZip),
+    ("testArchiveHTMLDeduplicatesSVGSymbols", testArchiveHTMLDeduplicatesSVGSymbols),
     ("testArchiveReaderBoundedLimitsAndStreamBudget", testArchiveReaderBoundedLimitsAndStreamBudget),
     ("testArchiveReaderSingleCompressedStreamsAndEdgeCases", testArchiveReaderSingleCompressedStreamsAndEdgeCases),
     ("testCSVParserQuotesGBKAndLimits", testCSVParserQuotesGBKAndLimits),
@@ -2124,7 +2360,9 @@ let cases: [(String, () throws -> Void)] = [
     ("testArchivePathDecoderMaxBytesTruncation", testArchivePathDecoderMaxBytesTruncation),
     ("testArchiveTreeBuilderDepthCappingAndLeafPreservation", testArchiveTreeBuilderDepthCappingAndLeafPreservation),
     ("testArchiveTreeBuilderNodeLimitAndUniqueDeepChains", testArchiveTreeBuilderNodeLimitAndUniqueDeepChains),
-    ("testHTMLRendererIterativeRenderDepthAndByteBudget", testHTMLRendererIterativeRenderDepthAndByteBudget)
+    ("testHTMLRendererIterativeRenderDepthAndByteBudget", testHTMLRendererIterativeRenderDepthAndByteBudget),
+    ("testAccessibleColorTokensAcrossAllWrappers", testAccessibleColorTokensAcrossAllWrappers),
+    ("testArchiveHTMLUsesNativeDisclosureAndListSemantics", testArchiveHTMLUsesNativeDisclosureAndListSemantics)
 ]
 
 var failed = 0

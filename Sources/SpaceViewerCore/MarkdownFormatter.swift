@@ -1245,10 +1245,10 @@ public enum MarkdownFormatter {
     """
 
     private static let uncheckedBoxSVG = """
-    <svg class="task-box" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="2" y="2" width="12" height="12" rx="3"/></svg>
+    <svg class="task-box" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" role="img" aria-label="Incomplete"><rect x="2" y="2" width="12" height="12" rx="3"/></svg>
     """
 
     private static let checkedBoxSVG = """
-    <svg class="task-box is-checked" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><rect x="2" y="2" width="12" height="12" rx="3" fill="currentColor" fill-opacity="0.12" stroke="currentColor" stroke-opacity="0.5" stroke-width="1.3"/><path d="M5.2 8.2L7.1 10.1L11 6.1" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <svg class="task-box is-checked" viewBox="0 0 16 16" width="14" height="14" fill="none" role="img" aria-label="Completed"><rect x="2" y="2" width="12" height="12" rx="3" fill="currentColor" fill-opacity="0.12" stroke="currentColor" stroke-opacity="0.5" stroke-width="1.3"/><path d="M5.2 8.2L7.1 10.1L11 6.1" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg>
     """
 }

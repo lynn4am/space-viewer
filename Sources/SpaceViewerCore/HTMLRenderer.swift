@@ -173,7 +173,7 @@ public enum HTMLRenderer {
         let depthLimit = max(1, maxDepth)
         let byteBudget = max(1024, maxHTMLBytes)
         var body = String()
-        let estimatedBytes = min(byteBudget, max(2048, (data.fileCount + data.folderCount) * 220))
+        let estimatedBytes = min(byteBudget, max(2048, (data.fileCount + data.folderCount) * 320))
         body.reserveCapacity(estimatedBytes)
 
         if data.isHeaderEncrypted {
@@ -202,7 +202,7 @@ public enum HTMLRenderer {
             let totalVisible = data.fileCount + data.folderCount
             let autoOpenDepth = PreviewSizeEstimator.archiveAutoOpenDepth(for: data)
 
-            body.append("<main class=\"archive\"><div class=\"tree\" role=\"tree\">")
+            body.append("<main class=\"archive\"><ul class=\"tree\">")
             let renderOutcome = appendArchiveNodesIteratively(
                 data.nodes,
                 autoOpenDepth: autoOpenDepth,
@@ -210,7 +210,7 @@ public enum HTMLRenderer {
                 maxHTMLBytes: byteBudget,
                 to: &body
             )
-            body.append("</div>")
+            body.append("</ul>")
 
             var notes: [String] = []
             if let filter = data.singleStreamFilter {
@@ -251,13 +251,13 @@ public enum HTMLRenderer {
     }
 
     private static let archiveChevronSVG =
-        "<svg class=\"caret-svg\" width=\"8\" height=\"8\" viewBox=\"0 0 8 8\" fill=\"none\" aria-hidden=\"true\"><path d=\"M2.5 1.5L5.5 4L2.5 6.5\" stroke=\"currentColor\" stroke-width=\"1.35\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"
+        "<svg class=\"caret-svg\" width=\"8\" height=\"8\" aria-hidden=\"true\"><use href=\"#sv-icon-chevron\"/></svg>"
 
     private static let archiveFolderSVG =
-        "<svg class=\"icon icon-folder\" width=\"14\" height=\"14\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\"><path d=\"M1.75 4.25C1.75 3.42 2.42 2.75 3.25 2.75H6.15C6.53 2.75 6.89 2.9 7.16 3.17L8.09 4.1C8.23 4.24 8.42 4.32 8.62 4.32H12.75C13.58 4.32 14.25 4.99 14.25 5.82V11.75C14.25 12.58 13.58 13.25 12.75 13.25H3.25C2.42 13.25 1.75 12.58 1.75 11.75V4.25Z\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/></svg>"
+        "<svg class=\"icon icon-folder\" width=\"14\" height=\"14\" aria-hidden=\"true\"><use href=\"#sv-icon-folder\"/></svg>"
 
     private static let archiveFileSVG =
-        "<svg class=\"icon icon-file\" width=\"14\" height=\"14\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\"><path d=\"M3.75 2.75C3.75 2.2 4.2 1.75 4.75 1.75H9.1C9.37 1.75 9.62 1.86 9.81 2.04L12.46 4.69C12.64 4.88 12.75 5.13 12.75 5.4V13.25C12.75 13.8 12.3 14.25 11.75 14.25H4.75C4.2 14.25 3.75 13.8 3.75 13.25V2.75Z\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/><path d=\"M9.25 1.9V4.75C9.25 5.03 9.47 5.25 9.75 5.25H12.6\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"
+        "<svg class=\"icon icon-file\" width=\"14\" height=\"14\" aria-hidden=\"true\"><use href=\"#sv-icon-file\"/></svg>"
 
     private enum ArchiveRenderEvent {
         case open(node: ArchiveTreeNode, depth: Int)
@@ -289,7 +289,7 @@ public enum HTMLRenderer {
         while let event = stack.popLast() {
             switch event {
             case .closeFolder:
-                html.append("</div></details>")
+                html.append("</ul></details></li>")
                 openFolderCount -= 1
 
             case .open(let node, let depth):
@@ -304,27 +304,27 @@ public enum HTMLRenderer {
                 switch node.kind {
                 case .directory:
                     if node.children.isEmpty {
-                        html.append("<div class=\"row row-folder-empty\(encryptedClass)\" role=\"treeitem\">")
+                        html.append("<li class=\"tree-item\"><div class=\"row row-folder-empty\(encryptedClass)\">")
                         html.append("<span class=\"caret-spacer\" aria-hidden=\"true\"></span>")
                         html.append(archiveFolderSVG)
                         html.append("<span class=\"name\">\(escapedName)</span>")
-                        html.append("</div>")
+                        html.append("</div></li>")
                     } else if depth + 1 >= maxDepth {
                         truncatedByDepth = true
-                        html.append("<div class=\"row row-folder-empty\(encryptedClass)\" role=\"treeitem\">")
+                        html.append("<li class=\"tree-item\"><div class=\"row row-folder-empty\(encryptedClass)\">")
                         html.append("<span class=\"caret-spacer\" aria-hidden=\"true\"></span>")
                         html.append(archiveFolderSVG)
                         html.append("<span class=\"name\">\(escapedName)</span>")
-                        html.append("</div>")
+                        html.append("</div></li>")
                     } else {
                         let openAttr = depth < autoOpenDepth ? " open" : ""
-                        html.append("<details class=\"folder\(encryptedClass)\"\(openAttr)>")
-                        html.append("<summary class=\"row row-folder\(encryptedClass)\" role=\"treeitem\">")
+                        html.append("<li class=\"tree-item\"><details class=\"folder\(encryptedClass)\"\(openAttr)>")
+                        html.append("<summary class=\"row row-folder\(encryptedClass)\">")
                         html.append("<span class=\"caret\">\(archiveChevronSVG)</span>")
                         html.append(archiveFolderSVG)
                         html.append("<span class=\"name\">\(escapedName)</span>")
                         html.append("</summary>")
-                        html.append("<div class=\"children\" role=\"group\">")
+                        html.append("<ul class=\"children\">")
                         openFolderCount += 1
                         stack.append(.closeFolder)
                         for child in node.children.reversed() {
@@ -333,17 +333,17 @@ public enum HTMLRenderer {
                     }
 
                 case .file:
-                    html.append("<div class=\"row row-file\(encryptedClass)\" role=\"treeitem\">")
+                    html.append("<li class=\"tree-item\"><div class=\"row row-file\(encryptedClass)\">")
                     html.append("<span class=\"caret-spacer\" aria-hidden=\"true\"></span>")
                     html.append(archiveFileSVG)
                     html.append("<span class=\"name\">\(escapedName)</span>")
                     if let size = node.size {
                         html.append("<span class=\"size\">\(HTMLUtil.escape(HTMLUtil.formatByteSize(size)))</span>")
                     }
-                    html.append("</div>")
+                    html.append("</div></li>")
 
                 case .symlink(let target):
-                    html.append("<div class=\"row row-file row-symlink\(encryptedClass)\" role=\"treeitem\">")
+                    html.append("<li class=\"tree-item\"><div class=\"row row-file row-symlink\(encryptedClass)\">")
                     html.append("<span class=\"caret-spacer\" aria-hidden=\"true\"></span>")
                     html.append(archiveFileSVG)
                     html.append("<span class=\"name\">\(escapedName)")
@@ -354,7 +354,7 @@ public enum HTMLRenderer {
                     if let size = node.size, size > 0 {
                         html.append("<span class=\"size\">\(HTMLUtil.escape(HTMLUtil.formatByteSize(size)))</span>")
                     }
-                    html.append("</div>")
+                    html.append("</div></li>")
                 }
             }
 
@@ -364,7 +364,7 @@ public enum HTMLRenderer {
         }
 
         while openFolderCount > 0 {
-            html.append("</div></details>")
+            html.append("</ul></details></li>")
             openFolderCount -= 1
         }
 
@@ -481,26 +481,32 @@ public enum HTMLRenderer {
         """
     }
 
+    private static let baseColorTokensCSS = """
+    :root {
+        color-scheme: light dark;
+        --bg: #ffffff;
+        --fg: #111111;
+        --fg-secondary: #3a3a3c;
+        --muted: #6e6e73;
+        --hairline: rgba(0, 0, 0, 0.09);
+    }
+    @media (prefers-color-scheme: dark) {
+        :root {
+            --bg: #1e1e1e;
+            --fg: #f5f5f7;
+            --fg-secondary: #d2d2d7;
+            --muted: #98989d;
+            --hairline: rgba(255, 255, 255, 0.12);
+        }
+    }
+    """
+
     private static func wrapHTML(title: String, fontSize: Int, body: String) -> String {
         let codeFontSize = max(11, fontSize - 1)
         return """
         \(documentHead(title: title))
         <style>
-        :root {
-            color-scheme: light dark;
-            --bg: #ffffff;
-            --fg: #111111;
-            --muted: #86868b;
-            --hairline: rgba(0, 0, 0, 0.09);
-        }
-        @media (prefers-color-scheme: dark) {
-            :root {
-                --bg: #1e1e1e;
-                --fg: #f5f5f7;
-                --muted: #8e8e93;
-                --hairline: rgba(255, 255, 255, 0.12);
-            }
-        }
+        \(baseColorTokensCSS)
         * { box-sizing: border-box; }
         html, body {
             margin: 0;
@@ -551,7 +557,6 @@ public enum HTMLRenderer {
         .empty .sub {
             margin-top: 6px;
             font-size: 11.5px;
-            opacity: 0.85;
         }
         </style>
         </head>
@@ -566,13 +571,8 @@ public enum HTMLRenderer {
         """
         \(documentHead(title: title))
         <style>
+        \(baseColorTokensCSS)
         :root {
-            color-scheme: light dark;
-            --bg: #ffffff;
-            --fg: #111111;
-            --fg-secondary: #3a3a3c;
-            --muted: #86868b;
-            --hairline: rgba(0, 0, 0, 0.09);
             --hairline-strong: rgba(0, 0, 0, 0.16);
             --surface: rgba(0, 0, 0, 0.025);
             --surface-strong: rgba(0, 0, 0, 0.052);
@@ -581,11 +581,6 @@ public enum HTMLRenderer {
         }
         @media (prefers-color-scheme: dark) {
             :root {
-                --bg: #1e1e1e;
-                --fg: #f5f5f7;
-                --fg-secondary: #d2d2d7;
-                --muted: #8e8e93;
-                --hairline: rgba(255, 255, 255, 0.12);
                 --hairline-strong: rgba(255, 255, 255, 0.22);
                 --surface: rgba(255, 255, 255, 0.04);
                 --surface-strong: rgba(255, 255, 255, 0.08);
@@ -1032,22 +1027,12 @@ public enum HTMLRenderer {
         """
         \(documentHead(title: title))
         <style>
+        \(baseColorTokensCSS)
         :root {
-            color-scheme: light dark;
-            --bg: #ffffff;
-            --fg: #111111;
-            --fg-secondary: #3a3a3c;
-            --muted: #86868b;
-            --hairline: rgba(0, 0, 0, 0.09);
             --surface: rgba(0, 0, 0, 0.032);
         }
         @media (prefers-color-scheme: dark) {
             :root {
-                --bg: #1e1e1e;
-                --fg: #f5f5f7;
-                --fg-secondary: #d2d2d7;
-                --muted: #8e8e93;
-                --hairline: rgba(255, 255, 255, 0.12);
                 --surface: rgba(255, 255, 255, 0.05);
             }
         }
@@ -1062,11 +1047,24 @@ public enum HTMLRenderer {
             line-height: 1.38;
             -webkit-font-smoothing: antialiased;
         }
+        .svg-sprite {
+            position: absolute;
+            width: 0;
+            height: 0;
+            overflow: hidden;
+        }
         .archive {
             padding: 10px 14px 16px;
         }
         .tree {
             display: block;
+            list-style: none;
+            margin: 0;
+            padding: 0;
+        }
+        .tree-item {
+            margin: 0;
+            padding: 0;
         }
         .folder {
             margin: 0;
@@ -1076,15 +1074,20 @@ public enum HTMLRenderer {
             list-style: none;
             cursor: pointer;
             user-select: none;
+            min-height: 26px;
         }
         .folder > summary::-webkit-details-marker {
             display: none;
+        }
+        .folder > summary:focus-visible {
+            outline: 2px solid var(--fg);
+            outline-offset: -2px;
         }
         .row {
             display: flex;
             align-items: center;
             gap: 6px;
-            min-height: 23px;
+            min-height: 26px;
             padding: 2.5px 6px;
             border-radius: 5px;
             color: var(--fg);
@@ -1145,8 +1148,9 @@ public enum HTMLRenderer {
             white-space: nowrap;
         }
         .children {
-            margin-left: 11px;
-            padding-left: 10px;
+            list-style: none;
+            margin: 0 0 0 11px;
+            padding: 0 0 0 10px;
             border-left: 1px solid var(--hairline);
         }
         .row.is-encrypted,
@@ -1172,11 +1176,11 @@ public enum HTMLRenderer {
         .empty .sub {
             margin-top: 6px;
             font-size: 11.5px;
-            opacity: 0.85;
         }
         </style>
         </head>
         <body>
+        <svg class="svg-sprite" aria-hidden="true"><defs><symbol id="sv-icon-chevron" viewBox="0 0 8 8" fill="none"><path d="M2.5 1.5L5.5 4L2.5 6.5" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></symbol><symbol id="sv-icon-folder" viewBox="0 0 16 16" fill="none"><path d="M1.75 4.25C1.75 3.42 2.42 2.75 3.25 2.75H6.15C6.53 2.75 6.89 2.9 7.16 3.17L8.09 4.1C8.23 4.24 8.42 4.32 8.62 4.32H12.75C13.58 4.32 14.25 4.99 14.25 5.82V11.75C14.25 12.58 13.58 13.25 12.75 13.25H3.25C2.42 13.25 1.75 12.58 1.75 11.75V4.25Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></symbol><symbol id="sv-icon-file" viewBox="0 0 16 16" fill="none"><path d="M3.75 2.75C3.75 2.2 4.2 1.75 4.75 1.75H9.1C9.37 1.75 9.62 1.86 9.81 2.04L12.46 4.69C12.64 4.88 12.75 5.13 12.75 5.4V13.25C12.75 13.8 12.3 14.25 11.75 14.25H4.75C4.2 14.25 3.75 13.8 3.75 13.25V2.75Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M9.25 1.9V4.75C9.25 5.03 9.47 5.25 9.75 5.25H12.6" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></symbol></defs></svg>
         \(body)
         </body>
         </html>
@@ -1188,26 +1192,21 @@ public enum HTMLRenderer {
         return """
         \(documentHead(title: title))
         <style>
+        \(baseColorTokensCSS)
         :root {
-            color-scheme: light dark;
-            --bg: #ffffff;
-            --fg: #111111;
-            --fg-secondary: #3a3a3c;
-            --muted: #86868b;
             --grid: #e2e2e2;
             --surface: rgba(0, 0, 0, 0.03);
         }
         @media (prefers-color-scheme: dark) {
             :root {
-                --bg: #1e1e1e;
-                --fg: #f5f5f7;
-                --fg-secondary: #d2d2d7;
-                --muted: #8e8e93;
                 --grid: rgba(255, 255, 255, 0.14);
                 --surface: rgba(255, 255, 255, 0.05);
             }
         }
         * { box-sizing: border-box; }
+        html {
+            scroll-padding-top: 44px;
+        }
         html, body {
             margin: 0;
             padding: 0;
@@ -1257,12 +1256,23 @@ public enum HTMLRenderer {
             white-space: normal;
         }
         .cell-expand summary {
+            display: inline-flex;
+            align-items: center;
+            min-height: 24px;
+            min-width: 24px;
+            margin: -3px 0;
+            vertical-align: middle;
             cursor: pointer;
             list-style: none;
             white-space: nowrap;
+            border-radius: 3px;
         }
         .cell-expand summary::-webkit-details-marker {
             display: none;
+        }
+        .cell-expand summary:focus-visible {
+            outline: 2px solid var(--fg);
+            outline-offset: 1px;
         }
         .cell-expand .ellipsis {
             color: var(--muted);
@@ -1298,7 +1308,6 @@ public enum HTMLRenderer {
         .empty .sub {
             margin-top: 6px;
             font-size: 12px;
-            opacity: 0.85;
         }
         </style>
         </head>

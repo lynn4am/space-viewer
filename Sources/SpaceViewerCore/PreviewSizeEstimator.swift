@@ -292,7 +292,7 @@ public enum PreviewSizeEstimator {
 
         // Outer padding (14 * 2) + scrollbar (18) + breathing (16)
         let width = clamp(maxRowPx + 62.0, min: 440.0, max: 780.0)
-        var estimatedHeight = Double(visibleRows) * 23.0
+        var estimatedHeight = Double(visibleRows) * 26.0
             + 26.0 // outer padding
             + 44.0 // Quick Look titlebar/breathing
             + (hasFootnote ? 36.0 : 0.0)
