@@ -6,21 +6,33 @@ public struct ArchiveScanLimits: Sendable, Equatable {
     public let maxEntries: Int
     public let maxScanBytes: Int64
     public let maxScanDurationSeconds: Double
+    public let maxPathBytes: Int
+    public let maxDepth: Int
+    public let maxTreeNodes: Int
 
     public static let `default` = ArchiveScanLimits(
         maxEntries: SpaceViewerConstants.defaultArchiveMaxEntries,
         maxScanBytes: SpaceViewerConstants.defaultArchiveMaxScanBytes,
-        maxScanDurationSeconds: SpaceViewerConstants.defaultArchiveMaxScanDurationSeconds
+        maxScanDurationSeconds: SpaceViewerConstants.defaultArchiveMaxScanDurationSeconds,
+        maxPathBytes: SpaceViewerConstants.defaultArchiveMaxPathBytes,
+        maxDepth: SpaceViewerConstants.defaultArchiveMaxDepth,
+        maxTreeNodes: SpaceViewerConstants.defaultArchiveMaxTreeNodes
     )
 
     public init(
         maxEntries: Int = SpaceViewerConstants.defaultArchiveMaxEntries,
         maxScanBytes: Int64 = SpaceViewerConstants.defaultArchiveMaxScanBytes,
-        maxScanDurationSeconds: Double = SpaceViewerConstants.defaultArchiveMaxScanDurationSeconds
+        maxScanDurationSeconds: Double = SpaceViewerConstants.defaultArchiveMaxScanDurationSeconds,
+        maxPathBytes: Int = SpaceViewerConstants.defaultArchiveMaxPathBytes,
+        maxDepth: Int = SpaceViewerConstants.defaultArchiveMaxDepth,
+        maxTreeNodes: Int = SpaceViewerConstants.defaultArchiveMaxTreeNodes
     ) {
         self.maxEntries = max(1, maxEntries)
         self.maxScanBytes = max(4096, maxScanBytes)
         self.maxScanDurationSeconds = max(0.05, maxScanDurationSeconds)
+        self.maxPathBytes = max(64, maxPathBytes)
+        self.maxDepth = max(1, maxDepth)
+        self.maxTreeNodes = max(1, maxTreeNodes)
     }
 }
 
@@ -84,6 +96,8 @@ public struct ArchivePreviewData: Sendable, Equatable {
     public let filteredNoiseCount: Int
     public let stoppedByEntryLimit: Bool
     public let stoppedByScanBudget: Bool
+    public let stoppedByNodeLimit: Bool
+    public let truncatedDepth: Bool
     public let bytesScanned: Int64
     public let singleStreamFilter: String?
 
@@ -101,7 +115,9 @@ public struct ArchivePreviewData: Sendable, Equatable {
         stoppedByEntryLimit: Bool,
         stoppedByScanBudget: Bool,
         bytesScanned: Int64,
-        singleStreamFilter: String?
+        singleStreamFilter: String?,
+        stoppedByNodeLimit: Bool = false,
+        truncatedDepth: Bool = false
     ) {
         self.fileName = fileName
         self.formatName = formatName
@@ -115,6 +131,8 @@ public struct ArchivePreviewData: Sendable, Equatable {
         self.filteredNoiseCount = filteredNoiseCount
         self.stoppedByEntryLimit = stoppedByEntryLimit
         self.stoppedByScanBudget = stoppedByScanBudget
+        self.stoppedByNodeLimit = stoppedByNodeLimit
+        self.truncatedDepth = truncatedDepth
         self.bytesScanned = bytesScanned
         self.singleStreamFilter = singleStreamFilter
     }
@@ -172,26 +190,62 @@ public enum ArchivePathDecoder {
         return list
     }()
 
-    public static func decodeRawBytes(_ bytes: [UInt8]) -> String {
+    public static func decodeRawBytes(
+        _ bytes: [UInt8],
+        maxBytes: Int = SpaceViewerConstants.defaultArchiveMaxPathBytes
+    ) -> String {
         guard !bytes.isEmpty else { return "" }
-        if let utf8 = String(bytes: bytes, encoding: .utf8) {
+        let limit = max(1, maxBytes)
+        let bounded: [UInt8]
+        if bytes.count > limit {
+            let trimmed = StreamReader.trimIncompleteUTF8Tail(Data(bytes.prefix(limit)))
+            bounded = Array(trimmed)
+        } else {
+            bounded = bytes
+        }
+        guard !bounded.isEmpty else { return "" }
+        if let utf8 = String(bytes: bounded, encoding: .utf8) {
             return utf8
         }
-        let data = Data(bytes)
+        let data = Data(bounded)
         for encoding in fallbackEncodings {
             if let decoded = String(data: data, encoding: encoding), !decoded.isEmpty {
                 return decoded
             }
         }
-        return String(decoding: bytes, as: UTF8.self)
+        return String(decoding: bounded, as: UTF8.self)
     }
 
-    fileprivate static func decodeCString(_ ptr: UnsafePointer<CChar>?) -> String? {
+    fileprivate static func decodeCString(
+        _ ptr: UnsafePointer<CChar>?,
+        maxBytes: Int = SpaceViewerConstants.defaultArchiveMaxPathBytes
+    ) -> String? {
         guard let ptr else { return nil }
-        let len = strlen(ptr)
+        let limit = max(1, maxBytes)
+        let len = strnlen(ptr, limit)
         guard len > 0 else { return "" }
-        let bytes = UnsafeRawBufferPointer(start: ptr, count: len)
-        return decodeRawBytes(Array(bytes))
+        let raw = UnsafeRawBufferPointer(start: ptr, count: len)
+        if len == limit && ptr[limit] != 0 {
+            let trimmed = StreamReader.trimIncompleteUTF8Tail(Data(raw))
+            return decodeRawBytes(Array(trimmed), maxBytes: limit)
+        }
+        return decodeRawBytes(Array(raw), maxBytes: limit)
+    }
+
+    fileprivate static func decodeUTF8CString(
+        _ ptr: UnsafePointer<CChar>?,
+        maxBytes: Int = SpaceViewerConstants.defaultArchiveMaxPathBytes
+    ) -> String? {
+        guard let ptr else { return nil }
+        let limit = max(1, maxBytes)
+        let len = strnlen(ptr, limit)
+        guard len > 0 else { return "" }
+        let raw = UnsafeRawBufferPointer(start: ptr, count: len)
+        if len == limit && ptr[limit] != 0 {
+            let trimmed = StreamReader.trimIncompleteUTF8Tail(Data(raw))
+            return String(decoding: trimmed, as: UTF8.self)
+        }
+        return String(decoding: raw, as: UTF8.self)
     }
 }
 
@@ -204,6 +258,26 @@ public enum ArchiveTreeBuilder {
         public let folderCount: Int
         public let encryptedFileCount: Int
         public let allEntriesEncrypted: Bool
+        public let stoppedByNodeLimit: Bool
+        public let truncatedDepth: Bool
+
+        public init(
+            nodes: [ArchiveTreeNode],
+            fileCount: Int,
+            folderCount: Int,
+            encryptedFileCount: Int,
+            allEntriesEncrypted: Bool,
+            stoppedByNodeLimit: Bool = false,
+            truncatedDepth: Bool = false
+        ) {
+            self.nodes = nodes
+            self.fileCount = fileCount
+            self.folderCount = folderCount
+            self.encryptedFileCount = encryptedFileCount
+            self.allEntriesEncrypted = allEntriesEncrypted
+            self.stoppedByNodeLimit = stoppedByNodeLimit
+            self.truncatedDepth = truncatedDepth
+        }
     }
 
     public static func normalizePath(_ rawPath: String) -> (components: [String], hasTrailingSlash: Bool) {
@@ -233,13 +307,21 @@ public enum ArchiveTreeBuilder {
         return false
     }
 
-    public static func buildTree(from entries: [ArchiveRawEntry]) -> BuildResult {
+    public static func buildTree(
+        from entries: [ArchiveRawEntry],
+        limits: ArchiveScanLimits = .default
+    ) -> BuildResult {
+        let maxDepth = max(1, limits.maxDepth)
+        let maxTreeNodes = max(1, limits.maxTreeNodes)
         let root = MutableNode(name: "", kind: .directory)
+        var totalNodes = 0
+        var stoppedByNodeLimit = false
+        var truncatedDepth = false
 
         for entry in entries {
-            let (components, hasTrailingSlash) = normalizePath(entry.path)
-            guard !components.isEmpty else { continue }
-            guard !isFinderNoise(components: components) else { continue }
+            let (rawComponents, hasTrailingSlash) = normalizePath(entry.path)
+            guard !rawComponents.isEmpty else { continue }
+            guard !isFinderNoise(components: rawComponents) else { continue }
 
             let effectiveKind: ArchiveEntryKind
             if hasTrailingSlash, case .file = entry.kind {
@@ -248,19 +330,72 @@ public enum ArchiveTreeBuilder {
                 effectiveKind = entry.kind
             }
 
+            let components: [String]
+            if rawComponents.count > maxDepth {
+                truncatedDepth = true
+                let leaf = rawComponents[rawComponents.count - 1]
+                if maxDepth == 1 {
+                    components = ["…/\(leaf)"]
+                } else {
+                    var collapsed: [String] = []
+                    collapsed.reserveCapacity(maxDepth)
+                    collapsed.append(contentsOf: rawComponents.prefix(maxDepth - 2))
+                    collapsed.append("…")
+                    collapsed.append(leaf)
+                    components = collapsed
+                }
+            } else {
+                components = rawComponents
+            }
+
             var current = root
+            var hitNodeLimit = false
             if components.count > 1 {
                 for dirName in components.dropLast() {
-                    current = current.getOrCreateChildDirectory(named: dirName)
+                    if let existing = current.childrenByName[dirName] {
+                        if !existing.isDirectory {
+                            existing.kind = .directory
+                            existing.size = nil
+                        }
+                        current = existing
+                    } else if totalNodes < maxTreeNodes {
+                        let dir = MutableNode(name: dirName, kind: .directory)
+                        current.childrenByName[dirName] = dir
+                        totalNodes += 1
+                        current = dir
+                    } else {
+                        stoppedByNodeLimit = true
+                        hitNodeLimit = true
+                        break
+                    }
                 }
+            }
+
+            if hitNodeLimit {
+                continue
             }
 
             let leafName = components[components.count - 1]
             switch effectiveKind {
             case .directory:
-                let dirNode = current.getOrCreateChildDirectory(named: leafName)
-                if entry.isEncrypted {
-                    dirNode.explicitlyEncrypted = true
+                if let existing = current.childrenByName[leafName] {
+                    if !existing.isDirectory {
+                        existing.kind = .directory
+                        existing.size = nil
+                    }
+                    if entry.isEncrypted {
+                        existing.explicitlyEncrypted = true
+                    }
+                } else if totalNodes < maxTreeNodes {
+                    let dirNode = MutableNode(
+                        name: leafName,
+                        kind: .directory,
+                        explicitlyEncrypted: entry.isEncrypted
+                    )
+                    current.childrenByName[leafName] = dirNode
+                    totalNodes += 1
+                } else {
+                    stoppedByNodeLimit = true
                 }
             case .file, .symlink:
                 if let existing = current.childrenByName[leafName] {
@@ -269,7 +404,7 @@ public enum ArchiveTreeBuilder {
                         existing.size = entry.size
                         existing.explicitlyEncrypted = existing.explicitlyEncrypted || entry.isEncrypted
                     }
-                } else {
+                } else if totalNodes < maxTreeNodes {
                     let leaf = MutableNode(
                         name: leafName,
                         kind: effectiveKind,
@@ -277,54 +412,117 @@ public enum ArchiveTreeBuilder {
                         explicitlyEncrypted: entry.isEncrypted
                     )
                     current.childrenByName[leafName] = leaf
+                    totalNodes += 1
+                } else {
+                    stoppedByNodeLimit = true
                 }
             }
+        }
+
+        struct FreezeFrame {
+            let node: MutableNode
+            let children: [MutableNode]
+            var nextChildIndex: Int
+            var frozenChildren: [ArchiveTreeNode]
         }
 
         var fileCount = 0
         var folderCount = 0
         var encryptedFileCount = 0
 
-        func freeze(_ node: MutableNode) -> ArchiveTreeNode {
-            if node.isDirectory {
-                let frozenChildren = node.childrenByName.values
-                    .map(freeze)
-                    .sorted(by: compareNodes)
-
-                let effectiveEncrypted: Bool
-                if node.explicitlyEncrypted {
-                    effectiveEncrypted = true
-                } else if !frozenChildren.isEmpty {
-                    effectiveEncrypted = frozenChildren.allSatisfy(\.isEncrypted)
-                } else {
-                    effectiveEncrypted = false
-                }
-
-                folderCount += 1
-                return ArchiveTreeNode(
-                    name: node.name,
-                    kind: .directory,
-                    size: nil,
-                    isEncrypted: effectiveEncrypted,
-                    children: frozenChildren
-                )
-            } else {
+        func freezeIterative(startingAt startNode: MutableNode) -> ArchiveTreeNode {
+            if !startNode.isDirectory {
                 fileCount += 1
-                if node.explicitlyEncrypted {
+                if startNode.explicitlyEncrypted {
                     encryptedFileCount += 1
                 }
                 return ArchiveTreeNode(
-                    name: node.name,
-                    kind: node.kind,
-                    size: node.size,
-                    isEncrypted: node.explicitlyEncrypted,
+                    name: startNode.name,
+                    kind: startNode.kind,
+                    size: startNode.size,
+                    isEncrypted: startNode.explicitlyEncrypted,
                     children: []
                 )
             }
+
+            var initialFrame = FreezeFrame(
+                node: startNode,
+                children: Array(startNode.childrenByName.values),
+                nextChildIndex: 0,
+                frozenChildren: []
+            )
+            initialFrame.frozenChildren.reserveCapacity(initialFrame.children.count)
+            var stack: [FreezeFrame] = [initialFrame]
+
+            while !stack.isEmpty {
+                let topIdx = stack.count - 1
+                if stack[topIdx].nextChildIndex < stack[topIdx].children.count {
+                    let child = stack[topIdx].children[stack[topIdx].nextChildIndex]
+                    stack[topIdx].nextChildIndex += 1
+
+                    if child.isDirectory {
+                        var childFrame = FreezeFrame(
+                            node: child,
+                            children: Array(child.childrenByName.values),
+                            nextChildIndex: 0,
+                            frozenChildren: []
+                        )
+                        childFrame.frozenChildren.reserveCapacity(childFrame.children.count)
+                        stack.append(childFrame)
+                    } else {
+                        fileCount += 1
+                        if child.explicitlyEncrypted {
+                            encryptedFileCount += 1
+                        }
+                        let frozenLeaf = ArchiveTreeNode(
+                            name: child.name,
+                            kind: child.kind,
+                            size: child.size,
+                            isEncrypted: child.explicitlyEncrypted,
+                            children: []
+                        )
+                        stack[topIdx].frozenChildren.append(frozenLeaf)
+                    }
+                } else {
+                    let completed = stack.removeLast()
+                    // Clear mutable children in post-order to prevent recursive ARC deallocation.
+                    completed.node.childrenByName.removeAll(keepingCapacity: false)
+
+                    let sortedChildren = completed.frozenChildren.sorted(by: compareNodes)
+                    let effectiveEncrypted: Bool
+                    if completed.node.explicitlyEncrypted {
+                        effectiveEncrypted = true
+                    } else if !sortedChildren.isEmpty {
+                        effectiveEncrypted = sortedChildren.allSatisfy(\.isEncrypted)
+                    } else {
+                        effectiveEncrypted = false
+                    }
+
+                    folderCount += 1
+                    let frozenDir = ArchiveTreeNode(
+                        name: completed.node.name,
+                        kind: .directory,
+                        size: nil,
+                        isEncrypted: effectiveEncrypted,
+                        children: sortedChildren
+                    )
+
+                    if stack.isEmpty {
+                        return frozenDir
+                    } else {
+                        stack[stack.count - 1].frozenChildren.append(frozenDir)
+                    }
+                }
+            }
+
+            return ArchiveTreeNode(name: startNode.name, kind: .directory)
         }
 
-        let topNodes = root.childrenByName.values
-            .map(freeze)
+        let topMutableNodes = Array(root.childrenByName.values)
+        root.childrenByName.removeAll(keepingCapacity: false)
+
+        let topNodes = topMutableNodes
+            .map(freezeIterative(startingAt:))
             .sorted(by: compareNodes)
 
         let allEncrypted: Bool
@@ -341,7 +539,9 @@ public enum ArchiveTreeBuilder {
             fileCount: fileCount,
             folderCount: folderCount,
             encryptedFileCount: encryptedFileCount,
-            allEntriesEncrypted: allEncrypted
+            allEntriesEncrypted: allEncrypted,
+            stoppedByNodeLimit: stoppedByNodeLimit,
+            truncatedDepth: truncatedDepth
         )
     }
 
@@ -378,19 +578,6 @@ public enum ArchiveTreeBuilder {
             self.kind = kind
             self.size = size
             self.explicitlyEncrypted = explicitlyEncrypted
-        }
-
-        func getOrCreateChildDirectory(named childName: String) -> MutableNode {
-            if let existing = childrenByName[childName] {
-                if !existing.isDirectory {
-                    existing.kind = .directory
-                    existing.size = nil
-                }
-                return existing
-            }
-            let dir = MutableNode(name: childName, kind: .directory)
-            childrenByName[childName] = dir
-            return dir
         }
     }
 }
@@ -775,12 +962,13 @@ public enum ArchiveReader {
                         fileName: fileName,
                         filterName: detectedFilter,
                         totalArchiveSize: fileSize,
-                        config: config
+                        config: config,
+                        limits: limits
                     )
                 }
             }
 
-            let path = decodeEntryPathname(lib: lib, entry: entry)
+            let path = decodeEntryPathname(lib: lib, entry: entry, maxBytes: limits.maxPathBytes)
             let (components, hasTrailingSlash) = ArchiveTreeBuilder.normalizePath(path)
             if components.isEmpty {
                 continue
@@ -800,7 +988,7 @@ public enum ArchiveReader {
             if mode == S_IFDIR || hasTrailingSlash {
                 kind = .directory
             } else if mode == S_IFLNK {
-                let target = decodeEntrySymlink(lib: lib, entry: entry)
+                let target = decodeEntrySymlink(lib: lib, entry: entry, maxBytes: limits.maxPathBytes)
                 kind = .symlink(target: target)
             } else {
                 kind = .file
@@ -839,13 +1027,15 @@ public enum ArchiveReader {
             return .archive(makeHeaderEncryptedData(fileName: fileName, totalSize: fileSize, bytesScanned: ctx.scanBytesRead))
         }
 
-        let built = ArchiveTreeBuilder.buildTree(from: rawEntries)
+        let built = ArchiveTreeBuilder.buildTree(from: rawEntries, limits: limits)
 
         // Single-effective-file direct preview: when an unencrypted archive (after filtering Finder noise)
         // contains exactly one .jsonl / .csv / .tsv file (at root or inside single wrapper folder(s)),
         // stream-extract only its head and render directly instead of forcing an extra tree step.
         if !stoppedByEntryLimit,
            !stoppedByScanBudget,
+           !built.stoppedByNodeLimit,
+           !built.truncatedDepth,
            built.fileCount == 1,
            built.encryptedFileCount == 0,
            let single = findSingleUnwrappedFile(in: built.nodes),
@@ -882,7 +1072,9 @@ public enum ArchiveReader {
                 stoppedByEntryLimit: stoppedByEntryLimit,
                 stoppedByScanBudget: stoppedByScanBudget,
                 bytesScanned: ctx.scanBytesRead > 0 ? ctx.scanBytesRead : ctx.probeBytesRead,
-                singleStreamFilter: nil
+                singleStreamFilter: nil,
+                stoppedByNodeLimit: built.stoppedByNodeLimit,
+                truncatedDepth: built.truncatedDepth
             )
         )
     }
@@ -1094,10 +1286,11 @@ public enum ArchiveReader {
         fileName: String,
         filterName: String,
         totalArchiveSize: UInt64,
-        config: EffectivePreviewConfig
+        config: EffectivePreviewConfig,
+        limits: ArchiveScanLimits
     ) throws -> ArchivePreviewContent {
         let strippedName = stripCompressionExtension(from: fileName)
-        let headerRawName = decodeEntryPathname(lib: lib, entry: entry)
+        let headerRawName = decodeEntryPathname(lib: lib, entry: entry, maxBytes: limits.maxPathBytes)
         let headerName = ArchiveTreeBuilder.normalizePath(headerRawName).components.last
 
         let innerName: String
@@ -1158,24 +1351,30 @@ public enum ArchiveReader {
 
     // MARK: - Helpers
 
-    private static func decodeEntryPathname(lib: LibArchiveLibrary, entry: OpaquePointer) -> String {
-        if let utf8Ptr = lib.entryPathnameUTF8(entry) {
-            let s = String(cString: utf8Ptr)
-            if !s.isEmpty {
-                return s
-            }
+    private static func decodeEntryPathname(
+        lib: LibArchiveLibrary,
+        entry: OpaquePointer,
+        maxBytes: Int = SpaceViewerConstants.defaultArchiveMaxPathBytes
+    ) -> String {
+        if let utf8Ptr = lib.entryPathnameUTF8(entry),
+           let s = ArchivePathDecoder.decodeUTF8CString(utf8Ptr, maxBytes: maxBytes),
+           !s.isEmpty {
+            return s
         }
-        return ArchivePathDecoder.decodeCString(lib.entryPathname(entry)) ?? ""
+        return ArchivePathDecoder.decodeCString(lib.entryPathname(entry), maxBytes: maxBytes) ?? ""
     }
 
-    private static func decodeEntrySymlink(lib: LibArchiveLibrary, entry: OpaquePointer) -> String? {
-        if let utf8Ptr = lib.entrySymlinkUTF8(entry) {
-            let s = String(cString: utf8Ptr)
-            if !s.isEmpty {
-                return s
-            }
+    private static func decodeEntrySymlink(
+        lib: LibArchiveLibrary,
+        entry: OpaquePointer,
+        maxBytes: Int = SpaceViewerConstants.defaultArchiveMaxPathBytes
+    ) -> String? {
+        if let utf8Ptr = lib.entrySymlinkUTF8(entry),
+           let s = ArchivePathDecoder.decodeUTF8CString(utf8Ptr, maxBytes: maxBytes),
+           !s.isEmpty {
+            return s
         }
-        if let decoded = ArchivePathDecoder.decodeCString(lib.entrySymlink(entry)), !decoded.isEmpty {
+        if let decoded = ArchivePathDecoder.decodeCString(lib.entrySymlink(entry), maxBytes: maxBytes), !decoded.isEmpty {
             return decoded
         }
         return nil

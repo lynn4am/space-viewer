@@ -960,6 +960,209 @@ func testPreviewSizeEstimatorContentHuggingAndBounds() throws {
     try assertEqual(csvSize.height, 880.0, "50-row CSV should open tall")
 }
 
+func countOccurrences(of needle: String, in haystack: String) -> Int {
+    guard !needle.isEmpty else { return 0 }
+    var count = 0
+    var searchStart = haystack.startIndex
+    while let range = haystack.range(of: needle, range: searchStart..<haystack.endIndex) {
+        count += 1
+        searchStart = range.upperBound
+    }
+    return count
+}
+
+func testArchivePathDecoderMaxBytesTruncation() throws {
+    let longASCII = Array(String(repeating: "a", count: 5_000).utf8)
+    let decodedASCII = ArchivePathDecoder.decodeRawBytes(longASCII, maxBytes: 128)
+    try assertEqual(decodedASCII.utf8.count, 128, "ASCII path should cap at maxBytes")
+
+    // Multi-byte UTF-8 Chinese characters ("中文" = 6 bytes per pair) cut mid-character at 10 bytes
+    let longUTF8 = Array(String(repeating: "中文", count: 100).utf8)
+    let decodedUTF8 = ArchivePathDecoder.decodeRawBytes(longUTF8, maxBytes: 10)
+    try assertTrue(decodedUTF8.utf8.count <= 10, "UTF-8 path should not exceed maxBytes")
+    try assertTrue(!decodedUTF8.contains("\u{FFFD}"), "truncated UTF-8 path should trim incomplete trailing bytes cleanly")
+    try assertEqual(decodedUTF8, "中文中", "10 bytes of 3-byte UTF-8 chars should trim to 9 bytes (3 chars)")
+}
+
+func testArchiveTreeBuilderDepthCappingAndLeafPreservation() throws {
+    let deepPath = String(repeating: "d/", count: 10_000) + "deep_leaf.txt"
+    let entry = ArchiveRawEntry(path: deepPath, kind: .file, size: 512, isEncrypted: true)
+
+    let built = ArchiveTreeBuilder.buildTree(from: [entry])
+    try assertTrue(built.truncatedDepth, "10,000-level path should record depth truncation")
+    try assertTrue(!built.stoppedByNodeLimit, "single deep path should fit within node limit after depth capping")
+    try assertEqual(built.fileCount, 1, "leaf file should be preserved")
+    try assertEqual(built.folderCount, SpaceViewerConstants.defaultArchiveMaxDepth - 1, "folders should be capped at maxDepth - 1")
+    try assertEqual(built.encryptedFileCount, 1)
+    try assertTrue(built.allEntriesEncrypted, "encrypted state should propagate through iterative post-order freeze")
+
+    // Iteratively walk to the leaf to confirm depth bound, collapsed marker, and leaf preservation
+    var depth = 0
+    var currentNodes = built.nodes
+    var sawEllipsis = false
+    var leafName: String?
+    while let first = currentNodes.first {
+        depth += 1
+        try assertTrue(first.isEncrypted, "every ancestor folder should inherit encrypted state")
+        if first.name == "…" {
+            sawEllipsis = true
+        }
+        if !first.isDirectory {
+            leafName = first.name
+            break
+        }
+        currentNodes = first.children
+    }
+    try assertEqual(depth, SpaceViewerConstants.defaultArchiveMaxDepth, "tree depth should match maxDepth")
+    try assertTrue(sawEllipsis, "collapsed path should contain ellipsis placeholder folder")
+    try assertEqual(leafName, "deep_leaf.txt", "leaf filename should be preserved after collapsing")
+
+    let preview = ArchivePreviewData(
+        fileName: "deep_10k.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 1024,
+        nodes: built.nodes,
+        fileCount: built.fileCount,
+        folderCount: built.folderCount,
+        encryptedFileCount: built.encryptedFileCount,
+        allEntriesEncrypted: built.allEntriesEncrypted,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 1024,
+        singleStreamFilter: nil,
+        stoppedByNodeLimit: built.stoppedByNodeLimit,
+        truncatedDepth: built.truncatedDepth
+    )
+    let html = HTMLRenderer.renderArchive(preview)
+    try assertTrue(html.contains("deep_leaf.txt"), "HTML should render preserved leaf filename")
+    try assertTrue(html.contains("Deep paths collapsed at depth limit"), "HTML should note depth truncation in footnote")
+    try assertEqual(
+        countOccurrences(of: "<details", in: html),
+        countOccurrences(of: "</details>", in: html),
+        "HTML details tags should remain balanced"
+    )
+    let estimated = PreviewSizeEstimator.estimateArchive(preview)
+    try assertTrue(estimated.width >= 440.0 && estimated.height >= 240.0, "size estimator should handle capped deep archive iteratively")
+}
+
+func testArchiveTreeBuilderNodeLimitAndUniqueDeepChains() throws {
+    var entries: [ArchiveRawEntry] = []
+    entries.reserveCapacity(1_000)
+    let chainSuffix = (1...39).map { "lvl\($0)" }.joined(separator: "/")
+    for i in 0..<1_000 {
+        let path = "chain_\(i)/\(chainSuffix)/item_\(i).txt"
+        entries.append(ArchiveRawEntry(path: path, kind: .file, size: 64))
+    }
+
+    let built = ArchiveTreeBuilder.buildTree(from: entries)
+    try assertTrue(built.stoppedByNodeLimit, "1,000 unique 40-level chains should hit maxTreeNodes")
+    try assertTrue(!built.truncatedDepth, "41-component paths are under default maxDepth=64")
+    try assertEqual(
+        built.fileCount + built.folderCount,
+        SpaceViewerConstants.defaultArchiveMaxTreeNodes,
+        "total synthesized nodes must be capped at defaultArchiveMaxTreeNodes"
+    )
+
+    let preview = ArchivePreviewData(
+        fileName: "wide_deep.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 65_536,
+        nodes: built.nodes,
+        fileCount: built.fileCount,
+        folderCount: built.folderCount,
+        encryptedFileCount: built.encryptedFileCount,
+        allEntriesEncrypted: built.allEntriesEncrypted,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 65_536,
+        singleStreamFilter: nil,
+        stoppedByNodeLimit: built.stoppedByNodeLimit,
+        truncatedDepth: built.truncatedDepth
+    )
+    let html = HTMLRenderer.renderArchive(preview)
+    try assertTrue(html.contains("Tree truncated at node limit"), "HTML should note node limit truncation")
+    try assertEqual(
+        countOccurrences(of: "<details", in: html),
+        countOccurrences(of: "</details>", in: html),
+        "HTML details tags should remain balanced"
+    )
+}
+
+func testHTMLRendererIterativeRenderDepthAndByteBudget() throws {
+    // 1. Normal nested archive under all limits -> no truncation flags or footnotes
+    let normalEntries: [ArchiveRawEntry] = [
+        ArchiveRawEntry(path: "project/src/app.swift", kind: .file, size: 2048),
+        ArchiveRawEntry(path: "project/docs/guide.md", kind: .file, size: 1024)
+    ]
+    let normalBuilt = ArchiveTreeBuilder.buildTree(from: normalEntries)
+    try assertTrue(!normalBuilt.stoppedByNodeLimit, "normal archive should not hit node limit")
+    try assertTrue(!normalBuilt.truncatedDepth, "normal archive should not hit depth limit")
+    let normalPreview = ArchivePreviewData(
+        fileName: "project.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 4096,
+        nodes: normalBuilt.nodes,
+        fileCount: normalBuilt.fileCount,
+        folderCount: normalBuilt.folderCount,
+        encryptedFileCount: 0,
+        allEntriesEncrypted: false,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 4096,
+        singleStreamFilter: nil,
+        stoppedByNodeLimit: normalBuilt.stoppedByNodeLimit,
+        truncatedDepth: normalBuilt.truncatedDepth
+    )
+    let normalHTML = HTMLRenderer.renderArchive(normalPreview)
+    try assertTrue(normalHTML.contains("app.swift") && normalHTML.contains("guide.md"), "normal archive should render all files")
+    try assertTrue(!normalHTML.contains("<footer class=\"footnote\">"), "normal archive should not render a truncation footnote")
+
+    // 2. Manually constructed deep node tree -> defensive render maxDepth and HTML byte budget
+    var current = ArchiveTreeNode(name: "bottom.txt", kind: .file, size: 12)
+    for level in stride(from: 79, through: 0, by: -1) {
+        current = ArchiveTreeNode(name: "dir_\(level)", kind: .directory, children: [current])
+    }
+    let syntheticDeep = ArchivePreviewData(
+        fileName: "synthetic_deep.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 2048,
+        nodes: [current],
+        fileCount: 1,
+        folderCount: 80,
+        encryptedFileCount: 0,
+        allEntriesEncrypted: false,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 2048,
+        singleStreamFilter: nil
+    )
+
+    let depthCappedHTML = HTMLRenderer.renderArchive(syntheticDeep, maxDepth: 10, maxHTMLBytes: 1_000_000)
+    try assertTrue(depthCappedHTML.contains("Deep paths collapsed at depth limit"), "defensive render depth cap should add footnote")
+    try assertTrue(!depthCappedHTML.contains("bottom.txt"), "nodes beyond defensive render maxDepth should not render")
+    try assertEqual(
+        countOccurrences(of: "<details", in: depthCappedHTML),
+        countOccurrences(of: "</details>", in: depthCappedHTML),
+        "depth-capped HTML details tags should remain balanced"
+    )
+
+    let byteCappedHTML = HTMLRenderer.renderArchive(syntheticDeep, maxDepth: 64, maxHTMLBytes: 2048)
+    try assertTrue(byteCappedHTML.contains("Preview truncated at HTML size limit"), "HTML byte budget should add footnote")
+    try assertEqual(
+        countOccurrences(of: "<details", in: byteCappedHTML),
+        countOccurrences(of: "</details>", in: byteCappedHTML),
+        "byte-capped HTML should close all open details tags cleanly"
+    )
+}
+
 let cases: [(String, () throws -> Void)] = [
     ("testConfigPartialAndFlexibleMaxSizeDecoding", testConfigPartialAndFlexibleMaxSizeDecoding),
     ("testConfigRoundTripSaveLoad", testConfigRoundTripSaveLoad),
@@ -979,7 +1182,11 @@ let cases: [(String, () throws -> Void)] = [
     ("testArchiveReaderSingleCompressedStreamsAndEdgeCases", testArchiveReaderSingleCompressedStreamsAndEdgeCases),
     ("testCSVParserQuotesGBKAndLimits", testCSVParserQuotesGBKAndLimits),
     ("testArchiveSingleFileJSONLZipAndCSVZip", testArchiveSingleFileJSONLZipAndCSVZip),
-    ("testPreviewSizeEstimatorContentHuggingAndBounds", testPreviewSizeEstimatorContentHuggingAndBounds)
+    ("testPreviewSizeEstimatorContentHuggingAndBounds", testPreviewSizeEstimatorContentHuggingAndBounds),
+    ("testArchivePathDecoderMaxBytesTruncation", testArchivePathDecoderMaxBytesTruncation),
+    ("testArchiveTreeBuilderDepthCappingAndLeafPreservation", testArchiveTreeBuilderDepthCappingAndLeafPreservation),
+    ("testArchiveTreeBuilderNodeLimitAndUniqueDeepChains", testArchiveTreeBuilderNodeLimitAndUniqueDeepChains),
+    ("testHTMLRendererIterativeRenderDepthAndByteBudget", testHTMLRendererIterativeRenderDepthAndByteBudget)
 ]
 
 var failed = 0

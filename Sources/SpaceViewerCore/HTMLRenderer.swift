@@ -164,10 +164,15 @@ public enum HTMLRenderer {
     }
 
     public static func renderArchive(
-        _ data: ArchivePreviewData
+        _ data: ArchivePreviewData,
+        maxDepth: Int = SpaceViewerConstants.defaultArchiveMaxDepth,
+        maxHTMLBytes: Int = SpaceViewerConstants.defaultArchiveMaxHTMLBytes
     ) -> String {
+        let depthLimit = max(1, maxDepth)
+        let byteBudget = max(1024, maxHTMLBytes)
         var body = String()
-        body.reserveCapacity(max(2048, (data.fileCount + data.folderCount) * 220))
+        let estimatedBytes = min(byteBudget, max(2048, (data.fileCount + data.folderCount) * 220))
+        body.reserveCapacity(estimatedBytes)
 
         if data.isHeaderEncrypted {
             body.append(
@@ -196,9 +201,13 @@ public enum HTMLRenderer {
             let autoOpenDepth = PreviewSizeEstimator.archiveAutoOpenDepth(for: data)
 
             body.append("<main class=\"archive\"><div class=\"tree\" role=\"tree\">")
-            for node in data.nodes {
-                appendArchiveNode(node, depth: 0, autoOpenDepth: autoOpenDepth, to: &body)
-            }
+            let renderOutcome = appendArchiveNodesIteratively(
+                data.nodes,
+                autoOpenDepth: autoOpenDepth,
+                maxDepth: depthLimit,
+                maxHTMLBytes: byteBudget,
+                to: &body
+            )
             body.append("</div>")
 
             var notes: [String] = []
@@ -209,6 +218,16 @@ public enum HTMLRenderer {
             } else if data.stoppedByScanBudget {
                 let scanned = HTMLUtil.formatByteSize(UInt64(max(0, data.bytesScanned)))
                 notes.append("Scanned first \(scanned) of compressed stream (\(HTMLUtil.formatByteSize(data.totalArchiveSize)) archive)")
+            }
+
+            if data.stoppedByNodeLimit {
+                notes.append("Tree truncated at node limit (\(totalVisible) items)")
+            }
+            if data.truncatedDepth || renderOutcome.truncatedByDepth {
+                notes.append("Deep paths collapsed at depth limit")
+            }
+            if renderOutcome.stoppedByByteBudget {
+                notes.append("Preview truncated at HTML size limit")
             }
 
             if data.allEntriesEncrypted {
@@ -238,62 +257,119 @@ public enum HTMLRenderer {
     private static let archiveFileSVG =
         "<svg class=\"icon icon-file\" width=\"14\" height=\"14\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\"><path d=\"M3.75 2.75C3.75 2.2 4.2 1.75 4.75 1.75H9.1C9.37 1.75 9.62 1.86 9.81 2.04L12.46 4.69C12.64 4.88 12.75 5.13 12.75 5.4V13.25C12.75 13.8 12.3 14.25 11.75 14.25H4.75C4.2 14.25 3.75 13.8 3.75 13.25V2.75Z\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/><path d=\"M9.25 1.9V4.75C9.25 5.03 9.47 5.25 9.75 5.25H12.6\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"
 
-    private static func appendArchiveNode(
-        _ node: ArchiveTreeNode,
-        depth: Int,
+    private enum ArchiveRenderEvent {
+        case open(node: ArchiveTreeNode, depth: Int)
+        case closeFolder
+    }
+
+    private struct ArchiveRenderOutcome {
+        let truncatedByDepth: Bool
+        let stoppedByByteBudget: Bool
+    }
+
+    private static func appendArchiveNodesIteratively(
+        _ rootNodes: [ArchiveTreeNode],
         autoOpenDepth: Int,
+        maxDepth: Int,
+        maxHTMLBytes: Int,
         to html: inout String
-    ) {
-        let encryptedClass = node.isEncrypted ? " is-encrypted" : ""
-        let escapedName = HTMLUtil.escape(node.name)
-
-        switch node.kind {
-        case .directory:
-            if node.children.isEmpty {
-                html.append("<div class=\"row row-folder-empty\(encryptedClass)\" role=\"treeitem\">")
-                html.append("<span class=\"caret-spacer\" aria-hidden=\"true\"></span>")
-                html.append(archiveFolderSVG)
-                html.append("<span class=\"name\">\(escapedName)</span>")
-                html.append("</div>")
-            } else {
-                let openAttr = depth < autoOpenDepth ? " open" : ""
-                html.append("<details class=\"folder\(encryptedClass)\"\(openAttr)>")
-                html.append("<summary class=\"row row-folder\(encryptedClass)\" role=\"treeitem\">")
-                html.append("<span class=\"caret\">\(archiveChevronSVG)</span>")
-                html.append(archiveFolderSVG)
-                html.append("<span class=\"name\">\(escapedName)</span>")
-                html.append("</summary>")
-                html.append("<div class=\"children\" role=\"group\">")
-                for child in node.children {
-                    appendArchiveNode(child, depth: depth + 1, autoOpenDepth: autoOpenDepth, to: &html)
-                }
-                html.append("</div></details>")
-            }
-
-        case .file:
-            html.append("<div class=\"row row-file\(encryptedClass)\" role=\"treeitem\">")
-            html.append("<span class=\"caret-spacer\" aria-hidden=\"true\"></span>")
-            html.append(archiveFileSVG)
-            html.append("<span class=\"name\">\(escapedName)</span>")
-            if let size = node.size {
-                html.append("<span class=\"size\">\(HTMLUtil.escape(HTMLUtil.formatByteSize(size)))</span>")
-            }
-            html.append("</div>")
-
-        case .symlink(let target):
-            html.append("<div class=\"row row-file row-symlink\(encryptedClass)\" role=\"treeitem\">")
-            html.append("<span class=\"caret-spacer\" aria-hidden=\"true\"></span>")
-            html.append(archiveFileSVG)
-            html.append("<span class=\"name\">\(escapedName)")
-            if let target, !target.isEmpty {
-                html.append("<span class=\"symlink-target\"> → \(HTMLUtil.escape(target))</span>")
-            }
-            html.append("</span>")
-            if let size = node.size, size > 0 {
-                html.append("<span class=\"size\">\(HTMLUtil.escape(HTMLUtil.formatByteSize(size)))</span>")
-            }
-            html.append("</div>")
+    ) -> ArchiveRenderOutcome {
+        var stack: [ArchiveRenderEvent] = []
+        stack.reserveCapacity(min(rootNodes.count, 128))
+        for node in rootNodes.reversed() {
+            stack.append(.open(node: node, depth: 0))
         }
+
+        var openFolderCount = 0
+        var truncatedByDepth = false
+        var stoppedByByteBudget = false
+
+        while let event = stack.popLast() {
+            switch event {
+            case .closeFolder:
+                html.append("</div></details>")
+                openFolderCount -= 1
+
+            case .open(let node, let depth):
+                if html.utf8.count >= maxHTMLBytes {
+                    stoppedByByteBudget = true
+                    break
+                }
+
+                let encryptedClass = node.isEncrypted ? " is-encrypted" : ""
+                let escapedName = HTMLUtil.escape(node.name)
+
+                switch node.kind {
+                case .directory:
+                    if node.children.isEmpty {
+                        html.append("<div class=\"row row-folder-empty\(encryptedClass)\" role=\"treeitem\">")
+                        html.append("<span class=\"caret-spacer\" aria-hidden=\"true\"></span>")
+                        html.append(archiveFolderSVG)
+                        html.append("<span class=\"name\">\(escapedName)</span>")
+                        html.append("</div>")
+                    } else if depth + 1 >= maxDepth {
+                        truncatedByDepth = true
+                        html.append("<div class=\"row row-folder-empty\(encryptedClass)\" role=\"treeitem\">")
+                        html.append("<span class=\"caret-spacer\" aria-hidden=\"true\"></span>")
+                        html.append(archiveFolderSVG)
+                        html.append("<span class=\"name\">\(escapedName)</span>")
+                        html.append("</div>")
+                    } else {
+                        let openAttr = depth < autoOpenDepth ? " open" : ""
+                        html.append("<details class=\"folder\(encryptedClass)\"\(openAttr)>")
+                        html.append("<summary class=\"row row-folder\(encryptedClass)\" role=\"treeitem\">")
+                        html.append("<span class=\"caret\">\(archiveChevronSVG)</span>")
+                        html.append(archiveFolderSVG)
+                        html.append("<span class=\"name\">\(escapedName)</span>")
+                        html.append("</summary>")
+                        html.append("<div class=\"children\" role=\"group\">")
+                        openFolderCount += 1
+                        stack.append(.closeFolder)
+                        for child in node.children.reversed() {
+                            stack.append(.open(node: child, depth: depth + 1))
+                        }
+                    }
+
+                case .file:
+                    html.append("<div class=\"row row-file\(encryptedClass)\" role=\"treeitem\">")
+                    html.append("<span class=\"caret-spacer\" aria-hidden=\"true\"></span>")
+                    html.append(archiveFileSVG)
+                    html.append("<span class=\"name\">\(escapedName)</span>")
+                    if let size = node.size {
+                        html.append("<span class=\"size\">\(HTMLUtil.escape(HTMLUtil.formatByteSize(size)))</span>")
+                    }
+                    html.append("</div>")
+
+                case .symlink(let target):
+                    html.append("<div class=\"row row-file row-symlink\(encryptedClass)\" role=\"treeitem\">")
+                    html.append("<span class=\"caret-spacer\" aria-hidden=\"true\"></span>")
+                    html.append(archiveFileSVG)
+                    html.append("<span class=\"name\">\(escapedName)")
+                    if let target, !target.isEmpty {
+                        html.append("<span class=\"symlink-target\"> → \(HTMLUtil.escape(target))</span>")
+                    }
+                    html.append("</span>")
+                    if let size = node.size, size > 0 {
+                        html.append("<span class=\"size\">\(HTMLUtil.escape(HTMLUtil.formatByteSize(size)))</span>")
+                    }
+                    html.append("</div>")
+                }
+            }
+
+            if stoppedByByteBudget {
+                break
+            }
+        }
+
+        while openFolderCount > 0 {
+            html.append("</div></details>")
+            openFolderCount -= 1
+        }
+
+        return ArchiveRenderOutcome(
+            truncatedByDepth: truncatedByDepth,
+            stoppedByByteBudget: stoppedByByteBudget
+        )
     }
 
     public static func renderCSV(

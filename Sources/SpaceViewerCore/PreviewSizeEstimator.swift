@@ -228,11 +228,18 @@ public enum PreviewSizeEstimator {
         }
 
         let autoOpenDepth = archiveAutoOpenDepth(for: parsed)
+        let maxDepth = SpaceViewerConstants.defaultArchiveMaxDepth
         var visibleRows = 0
         var maxRowPx = 0.0
         var hasCollapsedFolders = false
 
-        func walk(_ node: ArchiveTreeNode, depth: Int) {
+        var stack: [(node: ArchiveTreeNode, depth: Int)] = []
+        stack.reserveCapacity(min(parsed.nodes.count, 128))
+        for node in parsed.nodes.reversed() {
+            stack.append((node, 0))
+        }
+
+        while let (node, depth) = stack.popLast() {
             visibleRows += 1
             if visibleRows <= 140 {
                 let indentPx = Double(depth) * 22.0
@@ -258,9 +265,9 @@ public enum PreviewSizeEstimator {
             }
 
             if case .directory = node.kind, !node.children.isEmpty {
-                if depth < autoOpenDepth {
-                    for child in node.children {
-                        walk(child, depth: depth + 1)
+                if depth < autoOpenDepth && depth + 1 < maxDepth {
+                    for child in node.children.reversed() {
+                        stack.append((child, depth + 1))
                     }
                 } else {
                     hasCollapsedFolders = true
@@ -268,13 +275,11 @@ public enum PreviewSizeEstimator {
             }
         }
 
-        for node in parsed.nodes {
-            walk(node, depth: 0)
-        }
-
         let hasFootnote = parsed.singleStreamFilter != nil
             || parsed.stoppedByEntryLimit
             || parsed.stoppedByScanBudget
+            || parsed.stoppedByNodeLimit
+            || parsed.truncatedDepth
             || parsed.allEntriesEncrypted
             || parsed.encryptedFileCount > 0
 
