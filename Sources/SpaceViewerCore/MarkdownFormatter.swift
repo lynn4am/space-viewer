@@ -1186,11 +1186,20 @@ public enum MarkdownFormatter {
 
     // MARK: - Link Sanitization
 
+    private static let allowedLinkSchemes: Set<String> = ["http", "https", "mailto"]
+
     private static func sanitizedLinkHref(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let lower = trimmed.lowercased()
-        if lower.hasPrefix("javascript:") || lower.hasPrefix("vbscript:") || lower.hasPrefix("data:") {
+
+        if trimmed.hasPrefix("#") {
+            guard URLComponents(string: trimmed)?.scheme == nil else { return nil }
+            return trimmed
+        }
+
+        guard let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              allowedLinkSchemes.contains(scheme) else {
             return nil
         }
         return trimmed

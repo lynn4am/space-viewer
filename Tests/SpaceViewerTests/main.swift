@@ -305,6 +305,52 @@ func testMarkdownHTMLSanitizationAndTruncatedFenceHealing() throws {
     try assertTrue(html.contains("Showing first 64 KB"), "should show subtle truncation footnote")
 }
 
+func testMarkdownLinkSchemeAllowlist() throws {
+    let md = """
+    Allowed: [HTTPS](https://apple.com), [UpperHTTPS](HTTPS://APPLE.COM/docs), [HTTP](http://example.com), [Mail](mailto:user@example.com), [Section](#section).
+
+    Blocked: [SMB](smb://attacker.example/share), [UpperSMB](SMB://attacker.example/share), [File](file:///etc/passwd), [Shortcuts](shortcuts://run-shortcut?name=Exploit), [SSH](ssh://user@example.com), [Prefs](x-apple.systempreferences:com.apple.preference.security), [JS](javascript:alert(1)), [VBS](vbscript:msgbox(1)), [Data](data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==), [ProtoRel](//example.com/path), [RelPath](../secret), [AbsPath](/etc/passwd).
+    """
+
+    let parsed = MarkdownFormatter.render(markdown: md, fileName: "links.md")
+    let html = HTMLRenderer.renderMarkdown(parsed, config: SpaceViewerConfig.default.effective())
+
+    // Allowed schemes and fragment-only links should render as anchors
+    try assertTrue(html.contains("<a href=\"https://apple.com\">HTTPS</a>"), "should allow https links")
+    try assertTrue(html.contains("<a href=\"HTTPS://APPLE.COM/docs\">UpperHTTPS</a>"), "should allow mixed-case https links")
+    try assertTrue(html.contains("<a href=\"http://example.com\">HTTP</a>"), "should allow http links")
+    try assertTrue(html.contains("<a href=\"mailto:user@example.com\">Mail</a>"), "should allow mailto links")
+    try assertTrue(html.contains("<a href=\"#section\">Section</a>"), "should allow fragment-only # links")
+
+    // Disallowed schemes, protocol-relative URLs, and relative paths should be stripped to plain text
+    let blockedTargets = [
+        "smb://",
+        "SMB://",
+        "file://",
+        "shortcuts://",
+        "ssh://",
+        "x-apple.systempreferences:",
+        "javascript:",
+        "vbscript:",
+        "data:text/html",
+        "//example.com/path",
+        "../secret",
+        "/etc/passwd"
+    ]
+    for target in blockedTargets {
+        try assertTrue(!html.contains(target), "should strip disallowed link target \(target)")
+    }
+
+    let preservedLabels = [
+        "SMB", "UpperSMB", "File", "Shortcuts", "SSH", "Prefs",
+        "JS", "VBS", "Data", "ProtoRel", "RelPath", "AbsPath"
+    ]
+    for label in preservedLabels {
+        try assertTrue(html.contains(label), "should preserve plain text label \(label) for rejected link")
+        try assertTrue(!html.contains(">\(label)</a>"), "should not wrap rejected link label \(label) in anchor tag")
+    }
+}
+
 func runShell(_ command: String) throws {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -971,6 +1017,7 @@ let cases: [(String, () throws -> Void)] = [
     ("testMarkdownGFMTablesTasksCalloutsAndCodeBlocks", testMarkdownGFMTablesTasksCalloutsAndCodeBlocks),
     ("testMarkdownImagesPlaceholdersAndDataURI", testMarkdownImagesPlaceholdersAndDataURI),
     ("testMarkdownHTMLSanitizationAndTruncatedFenceHealing", testMarkdownHTMLSanitizationAndTruncatedFenceHealing),
+    ("testMarkdownLinkSchemeAllowlist", testMarkdownLinkSchemeAllowlist),
     ("testArchivePathDecoderUTF8AndGBKFallback", testArchivePathDecoderUTF8AndGBKFallback),
     ("testArchiveTreeBuilderSortingNoiseAndEncryptionPropagation", testArchiveTreeBuilderSortingNoiseAndEncryptionPropagation),
     ("testArchiveReaderZipTarTarGzAnd7zRealArchives", testArchiveReaderZipTarTarGzAnd7zRealArchives),
