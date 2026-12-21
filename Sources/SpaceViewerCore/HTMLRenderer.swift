@@ -238,6 +238,12 @@ public enum HTMLRenderer {
     private static let archiveFileSVG =
         "<svg class=\"icon icon-file\" width=\"14\" height=\"14\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\"><path d=\"M3.75 2.75C3.75 2.2 4.2 1.75 4.75 1.75H9.1C9.37 1.75 9.62 1.86 9.81 2.04L12.46 4.69C12.64 4.88 12.75 5.13 12.75 5.4V13.25C12.75 13.8 12.3 14.25 11.75 14.25H4.75C4.2 14.25 3.75 13.8 3.75 13.25V2.75Z\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/><path d=\"M9.25 1.9V4.75C9.25 5.03 9.47 5.25 9.75 5.25H12.6\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"
 
+    private static let archiveLockSVG =
+        "<svg class=\"encrypted-badge-icon\" width=\"10\" height=\"10\" viewBox=\"0 0 12 12\" fill=\"none\" aria-hidden=\"true\"><rect x=\"2.25\" y=\"5.25\" width=\"7.5\" height=\"5.25\" rx=\"1.25\" stroke=\"currentColor\" stroke-width=\"1.2\"/><path d=\"M3.75 5.25V3.75C3.75 2.51 4.76 1.5 6 1.5C7.24 1.5 8.25 2.51 8.25 3.75V5.25\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linecap=\"round\"/></svg>"
+
+    private static let archiveEncryptedBadgeHTML =
+        "<span class=\"encrypted-badge\">\(archiveLockSVG)<span>Encrypted</span></span>"
+
     private static func appendArchiveNode(
         _ node: ArchiveTreeNode,
         depth: Int,
@@ -245,6 +251,7 @@ public enum HTMLRenderer {
         to html: inout String
     ) {
         let encryptedClass = node.isEncrypted ? " is-encrypted" : ""
+        let encryptedBadge = node.isEncrypted ? archiveEncryptedBadgeHTML : ""
         let escapedName = HTMLUtil.escape(node.name)
 
         switch node.kind {
@@ -254,6 +261,7 @@ public enum HTMLRenderer {
                 html.append("<span class=\"caret-spacer\" aria-hidden=\"true\"></span>")
                 html.append(archiveFolderSVG)
                 html.append("<span class=\"name\">\(escapedName)</span>")
+                html.append(encryptedBadge)
                 html.append("</div>")
             } else {
                 let openAttr = depth < autoOpenDepth ? " open" : ""
@@ -262,6 +270,7 @@ public enum HTMLRenderer {
                 html.append("<span class=\"caret\">\(archiveChevronSVG)</span>")
                 html.append(archiveFolderSVG)
                 html.append("<span class=\"name\">\(escapedName)</span>")
+                html.append(encryptedBadge)
                 html.append("</summary>")
                 html.append("<div class=\"children\" role=\"group\">")
                 for child in node.children {
@@ -275,6 +284,7 @@ public enum HTMLRenderer {
             html.append("<span class=\"caret-spacer\" aria-hidden=\"true\"></span>")
             html.append(archiveFileSVG)
             html.append("<span class=\"name\">\(escapedName)</span>")
+            html.append(encryptedBadge)
             if let size = node.size {
                 html.append("<span class=\"size\">\(HTMLUtil.escape(HTMLUtil.formatByteSize(size)))</span>")
             }
@@ -289,6 +299,7 @@ public enum HTMLRenderer {
                 html.append("<span class=\"symlink-target\"> → \(HTMLUtil.escape(target))</span>")
             }
             html.append("</span>")
+            html.append(encryptedBadge)
             if let size = node.size, size > 0 {
                 html.append("<span class=\"size\">\(HTMLUtil.escape(HTMLUtil.formatByteSize(size)))</span>")
             }
@@ -1068,11 +1079,35 @@ public enum HTMLRenderer {
             padding-left: 10px;
             border-left: 1px solid var(--hairline);
         }
+        .encrypted-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 3px;
+            flex: 0 0 auto;
+            margin-left: 8px;
+            padding: 1px 6px 1px 5px;
+            border-radius: 999px;
+            background: var(--surface);
+            border: 1px solid var(--hairline);
+            font-size: 10.5px;
+            font-weight: 500;
+            line-height: 1.35;
+            color: var(--fg-secondary);
+            white-space: nowrap;
+        }
+        .encrypted-badge-icon {
+            width: 10px;
+            height: 10px;
+            flex: 0 0 10px;
+        }
+        .encrypted-badge + .size {
+            margin-left: 6px;
+        }
         .row.is-encrypted,
-        .row.is-encrypted .icon,
-        .row.is-encrypted .name,
-        .row.is-encrypted .size,
-        .row.is-encrypted .symlink-target {
+        .row.is-encrypted .name {
+            color: var(--fg-secondary);
+        }
+        .row.is-encrypted .icon {
             color: var(--muted);
         }
         .footnote {

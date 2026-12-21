@@ -960,6 +960,87 @@ func testPreviewSizeEstimatorContentHuggingAndBounds() throws {
     try assertEqual(csvSize.height, 880.0, "50-row CSV should open tall")
 }
 
+func testArchiveEncryptedBadgeRendering() throws {
+    let nodes: [ArchiveTreeNode] = [
+        ArchiveTreeNode(
+            name: "vault",
+            kind: .directory,
+            isEncrypted: true,
+            children: [
+                ArchiveTreeNode(name: "secret.key", kind: .file, size: 512, isEncrypted: true),
+                ArchiveTreeNode(name: "latest.key", kind: .symlink(target: "secret.key"), size: 10, isEncrypted: true)
+            ]
+        ),
+        ArchiveTreeNode(
+            name: "public",
+            kind: .directory,
+            isEncrypted: false,
+            children: [
+                ArchiveTreeNode(name: "readme.txt", kind: .file, size: 128, isEncrypted: false)
+            ]
+        ),
+        ArchiveTreeNode(name: "empty_vault", kind: .directory, isEncrypted: true)
+    ]
+
+    let data = ArchivePreviewData(
+        fileName: "mixed.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 2048,
+        nodes: nodes,
+        fileCount: 3,
+        folderCount: 3,
+        encryptedFileCount: 2,
+        allEntriesEncrypted: false,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 2048,
+        singleStreamFilter: nil
+    )
+
+    let html = HTMLRenderer.renderArchive(data)
+
+    // CSS defines the bordered pill badge and keeps encrypted row text at passing contrast
+    try assertTrue(html.contains(".encrypted-badge {"), "archive stylesheet should style .encrypted-badge")
+    try assertTrue(html.contains(".row.is-encrypted .name {"), "encrypted row name rule should be present")
+
+    // Encrypted entries emit a decorative lock SVG and visible 'Encrypted' badge text
+    let badgeMarkup = "<span class=\"encrypted-badge\"><svg class=\"encrypted-badge-icon\""
+    try assertTrue(html.contains(badgeMarkup), "encrypted entries should emit .encrypted-badge with lock SVG")
+    try assertTrue(html.contains("aria-hidden=\"true\""), "lock SVG should be marked decorative with aria-hidden")
+    try assertTrue(html.contains("<span class=\"name\">vault</span><span class=\"encrypted-badge\">"), "encrypted directory should render Encrypted badge")
+    try assertTrue(html.contains("<span class=\"name\">empty_vault</span><span class=\"encrypted-badge\">"), "encrypted empty directory should render Encrypted badge")
+    try assertTrue(html.contains("<span class=\"name\">secret.key</span><span class=\"encrypted-badge\">"), "encrypted file should render Encrypted badge")
+    try assertTrue(html.contains("<span class=\"symlink-target\"> → secret.key</span></span><span class=\"encrypted-badge\">"), "encrypted symlink should render Encrypted badge")
+    try assertTrue(html.contains("<span>Encrypted</span></span><span class=\"size\">512 B</span>"), "encrypted badge text should sit in DOM flow alongside entry size")
+
+    // Unencrypted entries must NOT render the encrypted badge
+    try assertTrue(html.contains("<span class=\"name\">public</span></summary>"), "unencrypted directory should not render Encrypted badge")
+    try assertTrue(html.contains("<span class=\"name\">readme.txt</span><span class=\"size\">128 B</span>"), "unencrypted file should not render Encrypted badge")
+
+    // Archive with only unencrypted entries must not contain any encrypted badge
+    let plainData = ArchivePreviewData(
+        fileName: "plain.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 1024,
+        nodes: [ArchiveTreeNode(name: "notes.txt", kind: .file, size: 64, isEncrypted: false)],
+        fileCount: 1,
+        folderCount: 0,
+        encryptedFileCount: 0,
+        allEntriesEncrypted: false,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 1024,
+        singleStreamFilter: nil
+    )
+    let plainHTML = HTMLRenderer.renderArchive(plainData)
+    try assertTrue(!plainHTML.contains("<span class=\"encrypted-badge\">"), "unencrypted archive should not emit encrypted badge markup")
+    try assertTrue(!plainHTML.contains("<span>Encrypted</span>"), "unencrypted archive should not emit Encrypted badge text")
+}
+
 let cases: [(String, () throws -> Void)] = [
     ("testConfigPartialAndFlexibleMaxSizeDecoding", testConfigPartialAndFlexibleMaxSizeDecoding),
     ("testConfigRoundTripSaveLoad", testConfigRoundTripSaveLoad),
@@ -975,6 +1056,7 @@ let cases: [(String, () throws -> Void)] = [
     ("testArchiveTreeBuilderSortingNoiseAndEncryptionPropagation", testArchiveTreeBuilderSortingNoiseAndEncryptionPropagation),
     ("testArchiveReaderZipTarTarGzAnd7zRealArchives", testArchiveReaderZipTarTarGzAnd7zRealArchives),
     ("testArchiveReaderWindowsGBKAndEncryptedZip", testArchiveReaderWindowsGBKAndEncryptedZip),
+    ("testArchiveEncryptedBadgeRendering", testArchiveEncryptedBadgeRendering),
     ("testArchiveReaderBoundedLimitsAndStreamBudget", testArchiveReaderBoundedLimitsAndStreamBudget),
     ("testArchiveReaderSingleCompressedStreamsAndEdgeCases", testArchiveReaderSingleCompressedStreamsAndEdgeCases),
     ("testCSVParserQuotesGBKAndLimits", testCSVParserQuotesGBKAndLimits),
