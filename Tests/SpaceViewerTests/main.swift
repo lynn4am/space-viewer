@@ -960,6 +960,66 @@ func testPreviewSizeEstimatorContentHuggingAndBounds() throws {
     try assertEqual(csvSize.height, 880.0, "50-row CSV should open tall")
 }
 
+func testArchiveHTMLUsesNativeDisclosureAndListSemantics() throws {
+    let nodes: [ArchiveTreeNode] = [
+        ArchiveTreeNode(name: "empty_dir", kind: .directory),
+        ArchiveTreeNode(
+            name: "src",
+            kind: .directory,
+            children: [
+                ArchiveTreeNode(
+                    name: "nested",
+                    kind: .directory,
+                    children: [
+                        ArchiveTreeNode(name: "deep.swift", kind: .file, size: 512)
+                    ]
+                ),
+                ArchiveTreeNode(name: "main.swift", kind: .file, size: 1024),
+                ArchiveTreeNode(name: "secret.key", kind: .file, size: 64, isEncrypted: true)
+            ]
+        ),
+        ArchiveTreeNode(name: "README.md", kind: .file, size: 2048),
+        ArchiveTreeNode(name: "latest", kind: .symlink(target: "src/main.swift"), size: 14)
+    ]
+
+    let data = ArchivePreviewData(
+        fileName: "project.zip",
+        formatName: "ZIP",
+        totalArchiveSize: 4096,
+        nodes: nodes,
+        fileCount: 4,
+        folderCount: 3,
+        encryptedFileCount: 1,
+        allEntriesEncrypted: false,
+        isHeaderEncrypted: false,
+        filteredNoiseCount: 0,
+        stoppedByEntryLimit: false,
+        stoppedByScanBudget: false,
+        bytesScanned: 4096,
+        singleStreamFilter: nil
+    )
+
+    let html = HTMLRenderer.renderArchive(data)
+
+    // No invalid ARIA tree roles
+    try assertTrue(!html.contains("role=\"tree\""), "archive HTML should not use role=\"tree\"")
+    try assertTrue(!html.contains("role=\"treeitem\""), "archive HTML should not use role=\"treeitem\"")
+    try assertTrue(!html.contains("role=\"group\""), "archive HTML should not use role=\"group\"")
+
+    // Semantic nested list structure and native disclosure controls
+    try assertTrue(html.contains("<ul class=\"tree\">"), "archive container should use semantic <ul>")
+    try assertTrue(html.contains("<ul class=\"children\">"), "nested folder children should use semantic <ul>")
+    try assertTrue(html.contains("<li class=\"tree-item\"><details class=\"folder\" open>"), "expandable folders should live inside <li> with native <details>")
+    try assertTrue(html.contains("<summary class=\"row row-folder\">"), "folder summary should preserve native implicit disclosure role")
+    try assertTrue(html.contains("<li class=\"tree-item\"><div class=\"row row-folder-empty\">"), "empty folders should render inside <li>")
+    try assertTrue(html.contains("<li class=\"tree-item\"><div class=\"row row-file\">"), "files should render inside <li>")
+    try assertTrue(html.contains("<li class=\"tree-item\"><div class=\"row row-file row-symlink\">"), "symlinks should render inside <li>")
+
+    // CSS list resets and keyboard focus-visible indicator
+    try assertTrue(html.contains("list-style: none;"), "CSS should reset default list bullets")
+    try assertTrue(html.contains(".folder > summary:focus-visible"), "CSS should style keyboard focus on folder summaries")
+}
+
 let cases: [(String, () throws -> Void)] = [
     ("testConfigPartialAndFlexibleMaxSizeDecoding", testConfigPartialAndFlexibleMaxSizeDecoding),
     ("testConfigRoundTripSaveLoad", testConfigRoundTripSaveLoad),
@@ -979,7 +1039,8 @@ let cases: [(String, () throws -> Void)] = [
     ("testArchiveReaderSingleCompressedStreamsAndEdgeCases", testArchiveReaderSingleCompressedStreamsAndEdgeCases),
     ("testCSVParserQuotesGBKAndLimits", testCSVParserQuotesGBKAndLimits),
     ("testArchiveSingleFileJSONLZipAndCSVZip", testArchiveSingleFileJSONLZipAndCSVZip),
-    ("testPreviewSizeEstimatorContentHuggingAndBounds", testPreviewSizeEstimatorContentHuggingAndBounds)
+    ("testPreviewSizeEstimatorContentHuggingAndBounds", testPreviewSizeEstimatorContentHuggingAndBounds),
+    ("testArchiveHTMLUsesNativeDisclosureAndListSemantics", testArchiveHTMLUsesNativeDisclosureAndListSemantics)
 ]
 
 var failed = 0

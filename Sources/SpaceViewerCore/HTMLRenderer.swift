@@ -195,11 +195,11 @@ public enum HTMLRenderer {
             let totalVisible = data.fileCount + data.folderCount
             let autoOpenDepth = PreviewSizeEstimator.archiveAutoOpenDepth(for: data)
 
-            body.append("<main class=\"archive\"><div class=\"tree\" role=\"tree\">")
+            body.append("<main class=\"archive\"><ul class=\"tree\">")
             for node in data.nodes {
                 appendArchiveNode(node, depth: 0, autoOpenDepth: autoOpenDepth, to: &body)
             }
-            body.append("</div>")
+            body.append("</ul>")
 
             var notes: [String] = []
             if let filter = data.singleStreamFilter {
@@ -250,38 +250,38 @@ public enum HTMLRenderer {
         switch node.kind {
         case .directory:
             if node.children.isEmpty {
-                html.append("<div class=\"row row-folder-empty\(encryptedClass)\" role=\"treeitem\">")
+                html.append("<li class=\"tree-item\"><div class=\"row row-folder-empty\(encryptedClass)\">")
                 html.append("<span class=\"caret-spacer\" aria-hidden=\"true\"></span>")
                 html.append(archiveFolderSVG)
                 html.append("<span class=\"name\">\(escapedName)</span>")
-                html.append("</div>")
+                html.append("</div></li>")
             } else {
                 let openAttr = depth < autoOpenDepth ? " open" : ""
-                html.append("<details class=\"folder\(encryptedClass)\"\(openAttr)>")
-                html.append("<summary class=\"row row-folder\(encryptedClass)\" role=\"treeitem\">")
+                html.append("<li class=\"tree-item\"><details class=\"folder\(encryptedClass)\"\(openAttr)>")
+                html.append("<summary class=\"row row-folder\(encryptedClass)\">")
                 html.append("<span class=\"caret\">\(archiveChevronSVG)</span>")
                 html.append(archiveFolderSVG)
                 html.append("<span class=\"name\">\(escapedName)</span>")
                 html.append("</summary>")
-                html.append("<div class=\"children\" role=\"group\">")
+                html.append("<ul class=\"children\">")
                 for child in node.children {
                     appendArchiveNode(child, depth: depth + 1, autoOpenDepth: autoOpenDepth, to: &html)
                 }
-                html.append("</div></details>")
+                html.append("</ul></details></li>")
             }
 
         case .file:
-            html.append("<div class=\"row row-file\(encryptedClass)\" role=\"treeitem\">")
+            html.append("<li class=\"tree-item\"><div class=\"row row-file\(encryptedClass)\">")
             html.append("<span class=\"caret-spacer\" aria-hidden=\"true\"></span>")
             html.append(archiveFileSVG)
             html.append("<span class=\"name\">\(escapedName)</span>")
             if let size = node.size {
                 html.append("<span class=\"size\">\(HTMLUtil.escape(HTMLUtil.formatByteSize(size)))</span>")
             }
-            html.append("</div>")
+            html.append("</div></li>")
 
         case .symlink(let target):
-            html.append("<div class=\"row row-file row-symlink\(encryptedClass)\" role=\"treeitem\">")
+            html.append("<li class=\"tree-item\"><div class=\"row row-file row-symlink\(encryptedClass)\">")
             html.append("<span class=\"caret-spacer\" aria-hidden=\"true\"></span>")
             html.append(archiveFileSVG)
             html.append("<span class=\"name\">\(escapedName)")
@@ -292,7 +292,7 @@ public enum HTMLRenderer {
             if let size = node.size, size > 0 {
                 html.append("<span class=\"size\">\(HTMLUtil.escape(HTMLUtil.formatByteSize(size)))</span>")
             }
-            html.append("</div>")
+            html.append("</div></li>")
         }
     }
 
@@ -986,6 +986,13 @@ public enum HTMLRenderer {
         }
         .tree {
             display: block;
+            list-style: none;
+            margin: 0;
+            padding: 0;
+        }
+        .tree-item {
+            margin: 0;
+            padding: 0;
         }
         .folder {
             margin: 0;
@@ -995,6 +1002,10 @@ public enum HTMLRenderer {
             list-style: none;
             cursor: pointer;
             user-select: none;
+        }
+        .folder > summary:focus-visible {
+            outline: 2px solid var(--fg);
+            outline-offset: 1px;
         }
         .folder > summary::-webkit-details-marker {
             display: none;
@@ -1064,8 +1075,9 @@ public enum HTMLRenderer {
             white-space: nowrap;
         }
         .children {
-            margin-left: 11px;
-            padding-left: 10px;
+            list-style: none;
+            margin: 0 0 0 11px;
+            padding: 0 0 0 10px;
             border-left: 1px solid var(--hairline);
         }
         .row.is-encrypted,
