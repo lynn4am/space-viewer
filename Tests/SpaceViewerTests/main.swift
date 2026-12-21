@@ -68,6 +68,21 @@ func testConfigRoundTripSaveLoad() throws {
     try assertEqual(reloaded, cfg)
 }
 
+func testConfigRangeConstantsAndClamping() throws {
+    try assertEqual(SpaceViewerConfig.maxLinesRange, 1...10_000)
+    try assertEqual(SpaceViewerConfig.maxSizeKBRange, 4...16_384)
+
+    let low = SpaceViewerConfig(maxLines: 0, maxSizeKB: 1).effective()
+    try assertEqual(low.maxLines, SpaceViewerConfig.maxLinesRange.lowerBound)
+    try assertEqual(low.maxSizeKB, SpaceViewerConfig.maxSizeKBRange.lowerBound)
+    try assertEqual(low.maxSizeBytes, SpaceViewerConfig.maxSizeKBRange.lowerBound * 1024)
+
+    let high = SpaceViewerConfig(maxLines: 99_999, maxSizeKB: 99_999).effective()
+    try assertEqual(high.maxLines, SpaceViewerConfig.maxLinesRange.upperBound)
+    try assertEqual(high.maxSizeKB, SpaceViewerConfig.maxSizeKBRange.upperBound)
+    try assertEqual(high.maxSizeBytes, SpaceViewerConfig.maxSizeKBRange.upperBound * 1024)
+}
+
 func testJSONLPreservesKeyOrderUnescapesUnicodeAndKeepsSlashes() throws {
     let rawLine = #"{"isbn":"9787547714416","uri":"tos:\/\/dev-bucket\/\u5f90\u6d0b\/a.pdf","big_id":9007199254740993123,"emoji":"\uD83D\uDE00","html":"<b>1 & 2</b>","ok":true,"empty":null}"#
     let formatted = try unwrap(JSONLFormatter.formatSingleJSON(data: Data(rawLine.utf8), indent: 4), "format JSON")
@@ -963,6 +978,7 @@ func testPreviewSizeEstimatorContentHuggingAndBounds() throws {
 let cases: [(String, () throws -> Void)] = [
     ("testConfigPartialAndFlexibleMaxSizeDecoding", testConfigPartialAndFlexibleMaxSizeDecoding),
     ("testConfigRoundTripSaveLoad", testConfigRoundTripSaveLoad),
+    ("testConfigRangeConstantsAndClamping", testConfigRangeConstantsAndClamping),
     ("testJSONLPreservesKeyOrderUnescapesUnicodeAndKeepsSlashes", testJSONLPreservesKeyOrderUnescapesUnicodeAndKeepsSlashes),
     ("testJSONLMaxLinesAndMonochromeHTMLRendering", testJSONLMaxLinesAndMonochromeHTMLRendering),
     ("testJSONLSingleLineByteCapTrimsUTF8Cleanly", testJSONLSingleLineByteCapTrimsUTF8Cleanly),

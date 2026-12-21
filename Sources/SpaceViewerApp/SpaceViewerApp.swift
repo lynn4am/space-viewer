@@ -75,8 +75,14 @@ final class SettingsViewModel: ObservableObject {
     func saveConfig() {
         guard !suppressAutoSave else { return }
         var normalized = config
-        normalized.maxLines = min(max(normalized.maxLines, 1), 10_000)
-        normalized.maxSizeKB = min(max(normalized.maxSizeKB, 4), 16_384)
+        normalized.maxLines = min(
+            max(normalized.maxLines, SpaceViewerConfig.maxLinesRange.lowerBound),
+            SpaceViewerConfig.maxLinesRange.upperBound
+        )
+        normalized.maxSizeKB = min(
+            max(normalized.maxSizeKB, SpaceViewerConfig.maxSizeKBRange.lowerBound),
+            SpaceViewerConfig.maxSizeKBRange.upperBound
+        )
         do {
             try ConfigStore.save(normalized)
             statusIsError = false
@@ -99,6 +105,22 @@ final class SettingsViewModel: ObservableObject {
 
 struct SettingsView: View {
     @StateObject private var vm = SettingsViewModel()
+
+    private static var maxLinesRangeCaption: String {
+        "范围 \(SpaceViewerConfig.maxLinesRange.lowerBound.formatted())–\(SpaceViewerConfig.maxLinesRange.upperBound.formatted()) 行"
+    }
+
+    private static var maxLinesRangeHint: String {
+        "有效范围 \(SpaceViewerConfig.maxLinesRange.lowerBound.formatted()) 至 \(SpaceViewerConfig.maxLinesRange.upperBound.formatted()) 行"
+    }
+
+    private static var maxSizeKBRangeCaption: String {
+        "范围 \(SpaceViewerConfig.maxSizeKBRange.lowerBound.formatted())–\(SpaceViewerConfig.maxSizeKBRange.upperBound.formatted()) KB"
+    }
+
+    private static var maxSizeKBRangeHint: String {
+        "有效范围 \(SpaceViewerConfig.maxSizeKBRange.lowerBound.formatted()) 至 \(SpaceViewerConfig.maxSizeKBRange.upperBound.formatted()) KB"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -149,27 +171,45 @@ struct SettingsView: View {
 
                 Section {
                     HStack {
-                        Text("最大预览行数")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("最大预览行数")
+                            Text(Self.maxLinesRangeCaption)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
                         Spacer()
-                        TextField("", value: $vm.config.maxLines, format: .number)
+                        TextField("最大预览行数（行）", value: $vm.config.maxLines, format: .number)
+                            .labelsHidden()
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 88)
                             .multilineTextAlignment(.trailing)
+                            .accessibilityLabel("最大预览行数（行）")
+                            .accessibilityHint(Self.maxLinesRangeHint)
                         Text("行")
                             .foregroundColor(.secondary)
                             .frame(width: 24, alignment: .leading)
+                            .accessibilityHidden(true)
                     }
 
                     HStack {
-                        Text("最大读取大小")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("最大读取大小")
+                            Text(Self.maxSizeKBRangeCaption)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
                         Spacer()
-                        TextField("", value: $vm.config.maxSizeKB, format: .number)
+                        TextField("最大读取大小（KB）", value: $vm.config.maxSizeKB, format: .number)
+                            .labelsHidden()
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 88)
                             .multilineTextAlignment(.trailing)
+                            .accessibilityLabel("最大读取大小（KB）")
+                            .accessibilityHint(Self.maxSizeKBRangeHint)
                         Text("KB")
                             .foregroundColor(.secondary)
                             .frame(width: 24, alignment: .leading)
+                            .accessibilityHidden(true)
                     }
                 }
             }
@@ -192,7 +232,7 @@ struct SettingsView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
-        .frame(width: 390, height: 378)
+        .frame(width: 390, height: 404)
         .onChange(of: vm.config) { _ in
             vm.saveConfig()
         }
